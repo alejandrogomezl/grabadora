@@ -4,11 +4,13 @@ Grabadora de conversaciones al estilo Plaud. El StickS3 graba solo, sin conexió
 el móvil recoge las grabaciones por Bluetooth, las transcribe y las resume.
 
 ```
-StickS3 ── graba a su flash (IMA-ADPCM, ~13 min de capacidad)
+StickS3 ── graba a su flash en Opus 14 kbps (~60 min), en partes de 30 s
    │ Bluetooth LE
    ▼
 App web en el móvil (Chrome Android, instalable)
-   ├─ guarda audio, transcripción y resumen en el propio móvil
+   ├─ recoge cada parte en directo y la borra del StickS3
+   ├─ guarda audio (Ogg Opus), transcripción y resumen en el móvil
+   ├─ copia todo en el servidor del homelab (server/, LXC en Proxmox)
    ├─ voz a texto: Groq Whisper (gratis) u otra API compatible con OpenAI
    └─ resumen y preguntas: Groq / OpenRouter / servidor propio, o Claude
 ```
@@ -19,6 +21,7 @@ App web en el móvil (Chrome Android, instalable)
 |---|---|
 | `firmware/` | PlatformIO para el StickS3: grabación, pantalla y servicio BLE |
 | `app/` | PWA estática (sin compilación): sincronización BLE, IA, interfaz |
+| `server/` | API para guardar las grabaciones (FastAPI; Docker o LXC con `deploy/proxmox-lxc.sh`) |
 | `tools/` | Prueba del codificador ADPCM del firmware frente al decodificador de la app |
 
 ## Puesta en marcha
@@ -46,12 +49,8 @@ y los minutos libres. Desde la app también se puede empezar/parar a distancia.
 
 ## Límites conocidos del MVP
 
-- Capacidad ~13 min en el StickS3 hasta pasar al móvil (no tiene SD).
-  Siguiente paso: codificar en Opus (~50 min) o enviar en directo al móvil.
-- Pasar audio por BLE va aprox. a 2–5× tiempo real (1 h de audio ≈ 15–30 min).
-- Web Bluetooth solo en Chrome/Edge para Android (no iPhone).
+- Sin móvil cerca caben ~60 min en el StickS3; con el móvil conectado no hay límite.
+- Web Bluetooth solo en Chrome/Edge para Android (no iPhone), y la app debe estar abierta para recoger en directo.
 - Sin separación de hablantes; la IA lo deduce por contexto.
-- La suscripción de Claude (Pro/Max) no sirve como clave para apps; para usar
-  Claude hace falta una clave de API. Los modelos gratis de OpenCode Zen
-  (p. ej. `deepseek-v4.1-flash-free`) no aceptan llamadas desde el navegador:
-  necesitarían un pequeño servidor intermedio (encaja en "URL base" de Ajustes).
+- La suscripción de Claude (Pro/Max) no sirve como clave para apps; para Claude hace falta clave de API.
+  Los modelos gratis de OpenCode Zen no aceptan llamadas desde el navegador.
