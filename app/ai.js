@@ -1,22 +1,16 @@
 // Transcripción y resumen desde el navegador.
 //  - Voz a texto: cualquier API compatible con OpenAI /audio/transcriptions (Groq por defecto)
 //  - Resumen: Claude (SDK oficial) o cualquier API compatible con OpenAI /chat/completions
-import { wavBlob } from "./adpcm.js";
-
-const SEGMENT_SECONDS = 600;  // 10 min de WAV 16 kHz ≈ 19 MB, por debajo del límite de 25 MB de Groq
-
-export async function transcribe(pcm, sampleRate, s, onProgress) {
+// segments: [{ blob, filename, offset }] — trozos de audio ya preparados por la app
+export async function transcribe(segments, s, onProgress) {
   if (!s.sttKey) throw new Error("Falta la clave de transcripción (Ajustes)");
   const base = (s.sttBase || "https://api.groq.com/openai/v1").replace(/\/$/, "");
-  const perSeg = SEGMENT_SECONDS * sampleRate;
-  const parts = Math.max(1, Math.ceil(pcm.length / perSeg));
-  const segments = [];
+  const out = [];
   let language = null;
-  for (let i = 0; i < parts; i++) {
-    onProgress?.(`transcribiendo ${parts > 1 ? `${i + 1}/${parts}` : ""}`.trim());
-    const offset = (i * perSeg) / sampleRate;
+  for (const [i, seg] of segments.entries()) {
+    onProgress?.(`transcribiendo ${segments.length > 1 ? `${i + 1}/${segments.length}` : ""}`.trim());
     const form = new FormData();
-    form.append("file", wavBlob(pcm.subarray(i * perSeg, (i + 1) * perSeg), sampleRate), "audio.wav");
+    form.append("file", seg.blob, seg.filename);
     form.append("model", s.sttModel || "whisper-large-v3-turbo");
     form.append("response_format", "verbose_json");
     if (s.language) form.append("language", s.language);
@@ -27,12 +21,12 @@ export async function transcribe(pcm, sampleRate, s, onProgress) {
     const data = await r.json();
     language ??= data.language;
     const segs = data.segments?.length ? data.segments : [{ start: 0, end: 0, text: data.text || "" }];
-    for (const seg of segs) {
-      const text = seg.text.trim();
-      if (text) segments.push({ start: seg.start + offset, end: seg.end + offset, text });
+    for (const x of segs) {
+      const text = x.text.trim();
+      if (text) out.push({ start: x.start + seg.offset, end: x.end + seg.offset, text });
     }
   }
-  return { language, segments, text: segments.map(x => x.text).join(" ") };
+  return { language, segments: out, text: out.map(x => x.text).join(" ") };
 }
 
 export function fmtTs(seconds) {

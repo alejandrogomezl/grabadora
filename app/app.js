@@ -1,11 +1,16 @@
 import { Recorder } from "./ble.js";
-import { decode, parseHeader, durationOf, wavBlob } from "./adpcm.js";
+import { decode as decodeAdpcm, wavBlob } from "./adpcm.js";
+import { parsePart, packPackets, unpackPackets, packetsDuration, oggOpus } from "./opus.js";
 import { transcribe, summarize, ask, listModels, fmtTs } from "./ai.js";
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
 // ------------------------------------------------------------------ almacenamiento (IndexedDB)
+//
+// Grabación: { id, recId, epoch, codec: "opus"|"ogg"|"adpcm", audio (ArrayBuffer), parts: [n],
+//   complete, duration, status, title, titleEdited, transcript, summary, error,
+//   updatedAt, serverAt (updatedAt subido al servidor), serverAudio (bool), remote (solo en servidor) }
 
 const dbp = new Promise((resolve, reject) => {
   const req = indexedDB.open("grabadora", 1);
@@ -28,14 +33,17 @@ const db = {
   put: rec => tx("readwrite", s => s.put(rec)),
   del: id => tx("readwrite", s => s.delete(id)),
 };
+const CONTENT_FIELDS = ["title", "transcript", "summary", "status", "error", "duration", "complete", "epoch"];
 async function patch(id, fields) {
-  const rec = await db.get(id);
-  if (!rec) return null;
-  Object.assign(rec, fields);
-  await db.put(rec);
-  if (current?.id === id) current = rec;
+  const r = await db.get(id);
+  if (!r) return null;
+  Object.assign(r, fields);
+  if (Object.keys(fields).some(k => CONTENT_FIELDS.includes(k))) r.updatedAt = Date.now();
+  await db.put(r);
+  if (current?.id === id) current = r;
   refresh();
-  return rec;
+  schedulePush(id);
+  return r;
 }
 
 // ------------------------------------------------------------------ ajustes
@@ -44,7 +52,8 @@ const DEFAULTS = {
   sttBase: "https://api.groq.com/openai/v1", sttKey: "", sttModel: "whisper-large-v3-turbo", language: "es",
   llmProvider: "openai", llmBase: "https://api.groq.com/openai/v1", llmKey: "", llmModel: "openai/gpt-oss-120b",
   anthropicKey: "", anthropicModel: "claude-opus-5-5",
-  autoProcess: true, deleteAfterSync: true,
+  serverUrl: "", serverToken: "",
+  autoProcess: true,
 };
 function loadSettings() {
   try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem("settings") || "{}") }; }
@@ -55,7 +64,7 @@ let settings = loadSettings();
 // ------------------------------------------------------------------ estado y utilidades
 
 const rec = new Recorder();
-let current = null;       // grabación abierta en detalle
+let current = null;
 let tab = "summary";
 let syncing = false;
 const processing = new Set();
@@ -76,8 +85,31 @@ const fmtDate = epoch => epoch
   ? new Date(epoch * 1000).toLocaleString("es-ES", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
   : "Fecha desconocida";
 const toSec = t => String(t).replace(/[[\]]/g, "").split(":").reduce((a, b) => a * 60 + Number(b), 0);
+const concat = (a, b) => { const o = new Uint8Array(a.byteLength + b.byteLength); o.set(new Uint8Array(a)); o.set(b, a.byteLength); return o.buffer; };
 
-// ------------------------------------------------------------------ dispositivo y sincronización
+// Audio reproducible y trozos para transcribir (≤30 min de Ogg ≈ 3 MB cada uno)
+function audioBlob(r) {
+  if (r.codec === "opus") return oggOpus(unpackPackets(new Uint8Array(r.audio)));
+  if (r.codec === "ogg") return new Blob([r.audio], { type: "audio/ogg" });
+  if (r.codec === "adpcm" || r.adpcm) return wavBlob(decodeAdpcm(new Uint8Array(r.audio || r.adpcm)), r.sampleRate || 16000);
+  return null;
+}
+function audioSegments(r) {
+  if (r.codec === "opus") {
+    const packets = unpackPackets(new Uint8Array(r.audio));
+    const per = 30 * 60 * 50;
+    const segs = [];
+    for (let i = 0; i < Math.max(1, packets.length); i += per)
+      segs.push({ blob: oggOpus(packets.slice(i, i + per)), filename: "audio.ogg", offset: packetsDuration(i) });
+    return segs;
+  }
+  if (r.codec === "ogg") return [{ blob: audioBlob(r), filename: "audio.ogg", offset: 0 }];
+  const pcm = decodeAdpcm(new Uint8Array(r.audio || r.adpcm)), rate = r.sampleRate || 16000, per = 600 * rate, segs = [];
+  for (let i = 0; i < pcm.length; i += per) segs.push({ blob: wavBlob(pcm.subarray(i, i + per), rate), filename: "audio.wav", offset: i / rate });
+  return segs;
+}
+
+// ------------------------------------------------------------------ dispositivo y paso en directo
 
 function renderDevice() {
   const st = rec.status;
@@ -90,52 +122,63 @@ function renderDevice() {
     $("#devSub").textContent = "Pulsa conectar con la grabadora encendida cerca";
     return;
   }
-  $("#devTitle").textContent = st?.rec ? `Grabando · ${fmtTs(st.secs)}` : syncing ? "Sincronizando…" : "StickS3 conectado";
-  $("#devSub").textContent = st
-    ? `Batería ${st.bat}%${st.chg ? " (cargando)" : ""} · ${st.n} en el dispositivo · ${fmtDur(st.freeSecs)} libres`
-    : "Leyendo estado…";
+  $("#devTitle").textContent = st?.rec ? `Grabando · ${fmtTs(st.secs)}` : syncing ? "Pasando al móvil…" : "StickS3 conectado";
+  $("#devSub").textContent = !st ? "Leyendo estado…"
+    : `Batería ${st.bat}%${st.chg ? " (cargando)" : ""} · ${st.pendingSecs ? fmtDur(st.pendingSecs) + " por pasar · " : ""}${fmtDur(st.freeSecs)} libres`;
   $("#remoteRec").textContent = st?.rec ? "■ Parar grabación" : "● Grabar";
   $("#remoteRec").classList.toggle("on", !!st?.rec);
 }
 
+let incompleteIds = new Set();
 async function sync() {
   if (syncing || !rec.connected) return;
   syncing = true;
   renderDevice();
   const bar = $("#syncBar"), fill = $("#syncFill");
+  const deviceKey = rec.device.id;
   try {
-    const files = await rec.list();
-    const deviceKey = rec.device.id;
-    const todo = [];
-    for (const f of files) {
-      const id = `${deviceKey}:${f.id}:${f.epoch}`;
-      const have = await db.get(id);
-      if (have) {
-        if (settings.deleteAfterSync) await rec.remove(f.id);
-      } else if (f.size > 16) todo.push({ ...f, key: id });
-      else await rec.remove(f.id);  // grabación vacía
+    for (let round = 0; round < 20 && rec.connected; round++) {
+      const files = await rec.list();
+      if (!files.length) break;
+      const total = files.reduce((a, f) => a + f.size, 0);
+      let done = 0;
+      bar.hidden = files.length < 2;  // con una sola parte (en directo) no hace falta barra
+      for (const f of files) {
+        const [recId, partStr] = f.id.split("_");
+        const part = Number(partStr);
+        const id = `${deviceKey}:${recId}`;
+        let r = await db.get(id);
+        if (!r?.parts?.includes(part)) {
+          const bytes = await rec.download(f.id, f.size, p => (fill.style.width = `${((done + p * f.size) / total) * 100}%`));
+          const parsed = parsePart(bytes);
+          r = (await db.get(id)) || {
+            id, recId, codec: "opus", audio: new ArrayBuffer(0), parts: [], complete: false, duration: 0,
+            epoch: parsed.epoch || Math.floor(Date.now() / 1000), status: "grabando", title: "",
+            transcript: null, summary: null, createdAt: Date.now(),
+          };
+          r.audio = concat(r.audio, packPackets(parsed.packets));
+          r.parts.push(part);
+          r.duration = packetsDuration(unpackPackets(new Uint8Array(r.audio)).length);
+          r.updatedAt = Date.now();
+          await db.put(r);
+          refresh();
+        }
+        await rec.remove(f.id);  // ya está a salvo en el móvil
+        done += f.size;
+      }
     }
-    const total = todo.reduce((a, f) => a + f.size, 0);
-    let doneBytes = 0;
-    bar.hidden = !todo.length;
-    for (const f of todo) {
-      $("#devSub").textContent = `Pasando ${todo.indexOf(f) + 1} de ${todo.length} al móvil…`;
-      const bytes = await rec.download(f.id, f.size, p => (fill.style.width = `${((doneBytes + p * f.size) / total) * 100}%`));
-      doneBytes += f.size;
-      const hdr = parseHeader(bytes);
-      await db.put({
-        id: f.key, deviceFile: f.id, epoch: hdr.epoch || Math.floor(Date.now() / 1000), sampleRate: hdr.sampleRate,
-        duration: durationOf(bytes.length, hdr.sampleRate), adpcm: bytes.buffer, status: "nuevo",
-        title: "", transcript: null, summary: null, createdAt: Date.now(),
-      });
-      if (settings.deleteAfterSync) await rec.remove(f.id);
-      refresh();
-      if (settings.autoProcess) process(f.key);
+    // Grabaciones que ya no se están escribiendo y sin partes pendientes: terminadas
+    const active = rec.status?.recId;
+    for (const r of await db.all()) {
+      if (r.complete === false && r.id.startsWith(deviceKey + ":") && r.recId !== active) {
+        await patch(r.id, { complete: true, status: "nuevo" });
+        if (settings.autoProcess) process(r.id);
+      }
     }
-    if (todo.length) toast(`${todo.length} grabación${todo.length > 1 ? "es" : ""} en el móvil`);
   } catch (e) {
     toast(`Sincronización: ${e.message}`);
   } finally {
+    incompleteIds = new Set((await db.all()).filter(r => r.complete === false).map(r => r.recId));
     syncing = false;
     bar.hidden = true;
     fill.style.width = "0";
@@ -146,11 +189,11 @@ async function sync() {
 rec.addEventListener("connected", () => { renderDevice(); sync(); });
 rec.addEventListener("disconnected", () => renderDevice());
 rec.addEventListener("status", e => {
-  const wasRec = renderDevice.lastRec;
-  renderDevice.lastRec = e.detail.rec;
+  const st = e.detail;
   renderDevice();
-  // Al parar una grabación aparece un fichero nuevo: sincronizar
-  if (wasRec && !e.detail.rec) setTimeout(sync, 1500);
+  // Hay partes nuevas, o una grabación que teníamos a medias ya no está activa
+  const finished = [...incompleteIds].some(id => id !== st.recId);
+  if (!syncing && (st.n > 0 || finished)) sync();
 });
 
 $("#connect").onclick = async () => {
@@ -166,12 +209,11 @@ async function process(id, { onlySummary = false } = {}) {
   if (processing.has(id)) return;
   processing.add(id);
   try {
-    let r = await db.get(id);
+    let r = await ensureAudio(id);
     let transcript = r.transcript;
     if (!transcript || !onlySummary) {
       await patch(id, { status: "transcribiendo", error: null });
-      const pcm = decode(new Uint8Array(r.adpcm));
-      transcript = await transcribe(pcm, r.sampleRate, settings, s => patch(id, { status: s }));
+      transcript = await transcribe(audioSegments(r), settings, s => patch(id, { status: s }));
       r = await patch(id, { transcript });
     }
     if (!transcript.segments.length) {
@@ -189,6 +231,73 @@ async function process(id, { onlySummary = false } = {}) {
   }
 }
 
+// ------------------------------------------------------------------ servidor (homelab)
+
+const serverOn = () => settings.serverUrl && settings.serverToken;
+async function api(path, opts = {}) {
+  const r = await fetch(settings.serverUrl.replace(/\/$/, "") + "/api" + path, {
+    ...opts, headers: { Authorization: `Bearer ${settings.serverToken}`, ...(opts.headers || {}) },
+  });
+  if (!r.ok) throw new Error(`Servidor: ${r.status} ${await r.text()}`);
+  return r;
+}
+
+const pushTimers = new Map();
+function schedulePush(id) {
+  if (!serverOn()) return;
+  clearTimeout(pushTimers.get(id));
+  pushTimers.set(id, setTimeout(() => push(id).catch(() => {}), 2000));
+}
+
+async function push(id) {
+  const r = await db.get(id);
+  if (!r || !r.complete || r.remote) return;
+  if (r.serverAt !== r.updatedAt) {
+    const { title, titleEdited, epoch, duration, status, error, transcript, summary, updatedAt } = r;
+    await api(`/recordings/${encodeURIComponent(id)}`, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, titleEdited, epoch, duration, status, error, transcript, summary, updatedAt, source: "stick" }),
+    });
+  }
+  if (!r.serverAudio && r.audio) {
+    const blob = audioBlob(r);
+    if (blob?.type === "audio/ogg") await api(`/recordings/${encodeURIComponent(id)}/audio`, { method: "PUT", body: blob });
+  }
+  const fresh = await db.get(id);
+  fresh.serverAt = r.updatedAt;
+  fresh.serverAudio = true;
+  await db.put(fresh);
+}
+
+// Sube lo pendiente y trae las grabaciones que solo están en el servidor
+async function syncServer() {
+  if (!serverOn()) return;
+  try {
+    const local = await db.all();
+    for (const r of local) if (r.complete && !r.remote && (r.serverAt !== r.updatedAt || !r.serverAudio)) await push(r.id);
+    const known = new Set(local.map(r => r.id));
+    const remote = await (await api("/recordings")).json();
+    for (const row of remote) {
+      if (known.has(row.id)) continue;
+      const meta = await (await api(`/recordings/${encodeURIComponent(row.id)}`)).json();
+      await db.put({ ...meta, codec: "ogg", audio: null, complete: true, remote: true, serverAt: meta.updatedAt, serverAudio: true });
+    }
+    if (remote.some(row => !known.has(row.id))) refresh();
+  } catch (e) {
+    console.warn(e);
+  }
+}
+
+// Las grabaciones bajadas del servidor traen el audio solo al abrirlas
+async function ensureAudio(id) {
+  const r = await db.get(id);
+  if (r.audio || !r.remote) return r;
+  const buf = await (await api(`/recordings/${encodeURIComponent(id)}/audio`)).arrayBuffer();
+  r.audio = buf;
+  await db.put(r);
+  return r;
+}
+
 // ------------------------------------------------------------------ vistas
 
 function show(view) {
@@ -201,13 +310,16 @@ function show(view) {
 
 async function renderList() {
   const recs = (await db.all()).sort((a, b) => b.epoch - a.epoch);
-  $("#list").innerHTML = recs.map(r => `
-    <button class="item" data-id="${esc(r.id)}">
-      <div class="t">${esc(r.title || "Grabación sin procesar")}</div>
-      <div class="m">${fmtDate(r.epoch)} · ${fmtDur(r.duration)}
-        ${r.status !== "listo" ? `<span class="badge ${r.status === "error" ? "error" : ""}">${esc(r.status)}</span>` : ""}</div>
-    </button>`).join("") ||
-    `<p class="empty">Aún no hay grabaciones en el móvil.<br>Graba con el botón A del StickS3 y conéctalo.</p>`;
+  $("#list").innerHTML = recs.map(r => {
+    const live = r.complete === false;
+    const badge = live ? `<span class="badge live">● grabando</span>`
+      : r.status !== "listo" ? `<span class="badge ${r.status === "error" ? "error" : ""}">${esc(r.status === "nuevo" ? "sin procesar" : r.status)}</span>` : "";
+    return `<button class="item" data-id="${esc(r.id)}">
+      <div class="t">${esc(r.title || (live ? "Grabación en curso" : "Grabación sin procesar"))}</div>
+      <div class="m">${fmtDate(r.epoch)} · ${fmtDur(r.duration)} ${badge}
+        ${serverOn() && r.complete && r.serverAt === r.updatedAt && r.serverAudio ? `<span class="cloud" title="Guardada en el servidor">☁</span>` : ""}</div>
+    </button>`;
+  }).join("") || `<p class="empty">Aún no hay grabaciones en el móvil.<br>Graba con el botón A del StickS3 y conéctalo.</p>`;
   document.querySelectorAll(".item").forEach(el => (el.onclick = () => (location.hash = `#/r/${encodeURIComponent(el.dataset.id)}`)));
 }
 
@@ -216,30 +328,38 @@ async function openDetail(id) {
   current = await db.get(id);
   if (!current) return (location.hash = "#/");
   tab = current.summary ? "summary" : current.transcript ? "transcript" : "summary";
-  if (audioUrl) URL.revokeObjectURL(audioUrl);
-  audioUrl = URL.createObjectURL(wavBlob(decode(new Uint8Array(current.adpcm)), current.sampleRate));
-  $("#audio").src = audioUrl;
   show("viewDetail");
   renderDetail();
+  try {
+    current = await ensureAudio(id);
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    audioUrl = URL.createObjectURL(audioBlob(current));
+    $("#audio").src = audioUrl;
+  } catch (e) {
+    toast(`No se pudo cargar el audio: ${e.message}`);
+  }
 }
 
 function renderDetail() {
   const r = current;
   if (!r) return;
-  if (document.activeElement !== $("#dTitle")) $("#dTitle").textContent = r.title || "Grabación sin procesar";
+  const live = r.complete === false;
+  if (document.activeElement !== $("#dTitle")) $("#dTitle").textContent = r.title || (live ? "Grabación en curso" : "Grabación sin procesar");
   $("#dMeta").textContent = `${fmtDate(r.epoch)} · ${fmtDur(r.duration)}${r.transcript?.language ? " · " + r.transcript.language : ""}`;
   const st = $("#dStatus");
-  st.hidden = r.status === "listo" || (r.status === "nuevo" && !processing.has(r.id));
+  st.hidden = !live && (r.status === "listo" || (r.status === "nuevo" && !processing.has(r.id)));
   st.className = "status" + (r.status === "error" ? " error" : "");
-  st.textContent = r.status === "error" ? `Error: ${r.error}` : `Procesando: ${r.status}…`;
+  st.textContent = live ? "Grabando: el audio llega al móvil cada 30 s. Se procesará al terminar."
+    : r.status === "error" ? `Error: ${r.error}` : `Procesando: ${r.status}…`;
+  $("#process").hidden = live;
   $("#process").textContent = r.transcript ? "Volver a transcribir" : "Transcribir y resumir";
-  $("#resummarize").hidden = !r.transcript;
+  $("#resummarize").hidden = !r.transcript || live;
   document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === tab));
 
   const s = r.summary, t = r.transcript;
   let html = "";
   if (tab === "summary") {
-    if (!s) html = `<p class="empty">${t ? "Sin resumen todavía." : "Sin procesar. Pulsa «Transcribir y resumir»."}</p>`;
+    if (!s) html = `<p class="empty">${live ? "" : t ? "Sin resumen todavía." : "Sin procesar. Pulsa «Transcribir y resumir»."}</p>`;
     else {
       html = marked.parse(s.summary || "");
       if (s.action_items.length) html += `<h3>Tareas</h3><ul class="todo">${s.action_items.map(a =>
@@ -277,11 +397,16 @@ $("#audio").ontimeupdate = () => {
   document.querySelectorAll(".seg[data-start]").forEach(el => el.classList.toggle("now", now >= el.dataset.start && now < el.dataset.end));
 };
 document.querySelectorAll("#tabs button").forEach(b => (b.onclick = () => { tab = b.dataset.tab; renderDetail(); }));
-$("#dTitle").onblur = () => patch(current.id, { title: $("#dTitle").textContent.trim(), titleEdited: true });
+$("#dTitle").onblur = () => {
+  const title = $("#dTitle").textContent.trim();
+  if (title && title !== current.title) patch(current.id, { title, titleEdited: true });
+};
 $("#process").onclick = () => process(current.id);
 $("#resummarize").onclick = () => process(current.id, { onlySummary: true });
 $("#delete").onclick = async () => {
-  if (!confirm("¿Eliminar esta grabación del móvil?")) return;
+  const where = serverOn() ? "del móvil y del servidor" : "del móvil";
+  if (!confirm(`¿Eliminar esta grabación ${where}?`)) return;
+  if (serverOn()) await api(`/recordings/${encodeURIComponent(current.id)}`, { method: "DELETE" }).catch(e => toast(e.message));
   await db.del(current.id);
   current = null;
   location.hash = "#/";
@@ -289,7 +414,7 @@ $("#delete").onclick = async () => {
 $("#download").onclick = () => {
   const a = document.createElement("a");
   a.href = audioUrl;
-  a.download = `${(current.title || current.deviceFile).replace(/[^\w\- áéíóúñÁÉÍÓÚÑ]/g, "")}.wav`;
+  a.download = `${(current.title || current.recId || "grabacion").replace(/[^\w\- áéíóúñÁÉÍÓÚÑ]/g, "")}.${current.codec === "adpcm" ? "wav" : "ogg"}`;
   a.click();
 };
 $("#share").onclick = async () => {
@@ -339,6 +464,13 @@ $("#loadModels").onclick = async () => {
     toast(`${models.length} modelos cargados: toca el campo Modelo para elegir`);
   } catch (e) { toast(e.message); }
 };
+$("#testServer").onclick = async () => {
+  const url = form.elements.serverUrl.value.trim().replace(/\/$/, ""), token = form.elements.serverToken.value.trim();
+  try {
+    const r = await fetch(`${url}/api/recordings`, { headers: { Authorization: `Bearer ${token}` } });
+    toast(r.ok ? `Conectado: ${(await r.json()).length} grabaciones en el servidor` : `El servidor respondió ${r.status}`);
+  } catch (e) { toast(`No se puede conectar: ${e.message}`); }
+};
 form.onsubmit = e => {
   e.preventDefault();
   const next = { ...settings };
@@ -350,6 +482,7 @@ form.onsubmit = e => {
   localStorage.setItem("settings", JSON.stringify(settings));
   toast("Ajustes guardados");
   history.back();
+  syncServer();
 };
 
 // ------------------------------------------------------------------ navegación
@@ -374,5 +507,11 @@ renderDevice();
 route();
 if (!settings.sttKey) setTimeout(() => toast("Configura la clave de transcripción en Ajustes ⚙", 5000), 800);
 
-// Reanudar grabaciones que quedaron a medias (app cerrada durante el procesado)
-db.all().then(all => all.filter(r => !["listo", "error", "nuevo"].includes(r.status)).forEach(r => process(r.id)));
+// Reanudar procesados que quedaron a medias y sincronizar con el servidor
+db.all().then(all => {
+  incompleteIds = new Set(all.filter(r => r.complete === false).map(r => r.recId));
+  all.filter(r => r.complete !== false && !["listo", "error", "nuevo"].includes(r.status)).forEach(r => process(r.id));
+  syncServer();
+});
+window.addEventListener("online", syncServer);
+setInterval(syncServer, 5 * 60 * 1000);

@@ -92,9 +92,15 @@
         <label>Modelo<input name="anthropicModel" placeholder="claude-opus-5-5"></label>
       </div>
 
-      <h3>Sincronización</h3>
-      <label class="check"><input type="checkbox" name="autoProcess"> Transcribir y resumir al sincronizar</label>
-      <label class="check"><input type="checkbox" name="deleteAfterSync"> Borrar del StickS3 tras pasarlo al móvil</label>
+      <h3>Servidor (copia de seguridad)</h3>
+      <p class="hint">Opcional. Guarda audio, transcripción y resumen en tu servidor y los recupera en otros dispositivos.</p>
+      <label>URL<input name="serverUrl" type="url" placeholder="https://grabadora.tudominio.com"></label>
+      <label>Token<input name="serverToken" type="password" autocomplete="off"></label>
+      <button type="button" id="testServer">Probar conexión</button>
+
+      <h3>Procesado</h3>
+      <label class="check"><input type="checkbox" name="autoProcess"> Transcribir y resumir al terminar cada grabación</label>
+      <p class="hint">El audio pasa al móvil mientras grabas (cada 30 s) y se borra del StickS3 en cuanto está a salvo.</p>
 
       <p class="hint">Las claves se guardan solo en este móvil y se envían directamente a cada proveedor.</p>
       <button class="primary" type="submit">Guardar</button>

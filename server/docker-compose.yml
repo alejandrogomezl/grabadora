@@ -1,0 +1,10 @@
+services:
+  grabadora:
+    build: .
+    container_name: grabadora
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      - ./data:/data
+    env_file: .env

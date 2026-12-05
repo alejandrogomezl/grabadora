@@ -2,3 +2,5 @@ firmware/.pio/
 firmware/.vscode/
 tools/adpcm_encode
 .DS_Store
+server/.env
+server/data/

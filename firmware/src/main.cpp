@@ -1,18 +1,22 @@
-// Grabadora para M5StickS3: graba a la flash en IMA-ADPCM y entrega las
-// grabaciones al móvil por Bluetooth LE (app web "Grabadora").
+// Grabadora para M5StickS3: graba a la flash en Opus y entrega las grabaciones
+// al móvil por Bluetooth LE (app web "Grabadora").
 //
 //   Botón A (frontal):  empezar / parar grabación
 //   Botón B (lateral):  encender pantalla / ver detalles
 //
-// Flujo: micro -> ring buffer en PSRAM -> tarea writer (ADPCM) -> /r/<id>.adp
-//        móvil -> comando "get" -> tarea de transferencia -> notificaciones BLE
+// Flujo: micro -> ring buffer en PSRAM -> tarea writer (Opus) -> /r/<grab>_<parte>.opu
+//        móvil -> comando "get" -> tarea de comandos -> notificaciones BLE
 //
-// Formato de fichero: cabecera de 16 bytes ("GRB1", sample_rate u32, epoch u32,
-// reservado u32) seguida de bloques IMA-ADPCM mono de 256 bytes (505 muestras),
-// con la misma disposición que los WAV IMA-ADPCM.
+// Cada grabación se guarda en partes de 30 s. Las partes cerradas se pueden pasar
+// al móvil y borrar mientras se sigue grabando, así que con el móvil conectado la
+// duración no está limitada por la flash.
+//
+// Formato de cada parte: cabecera de 16 bytes ("GRB2", sample_rate u32, epoch u32
+// del inicio de la grabación, nº de parte u16, reservado u16) y luego paquetes Opus
+// de 20 ms, cada uno precedido de su longitud (u16 LE).
 //
 // Protocolo BLE (servicio SVC_UUID):
-//   CMD  (write)  texto:  list | get <id> <offset> | del <id> | time <epoch> | rec 1|0 | stop
+//   CMD  (write)  texto:  list | get <parte> <offset> | del <parte> | time <epoch> | rec 1|0 | stop
 //   RESP (notify) líneas JSON terminadas en '\n' (pueden llegar troceadas)
 //   DATA (notify) [offset u32 LE][bytes del fichero]
 
@@ -22,6 +26,7 @@
 #include <Preferences.h>
 #include <freertos/stream_buffer.h>
 #include <sys/time.h>
+#include <opus.h>
 #include <vector>
 #include <algorithm>
 
@@ -29,11 +34,12 @@ static constexpr uint32_t SAMPLE_RATE = 16000;
 static constexpr size_t BLOCK_SAMPLES = 1600;  // 100 ms por lectura del micro
 static constexpr size_t NUM_BLOCKS = 3;
 static constexpr size_t RING_BYTES = 512 * 1024;
-static constexpr size_t ADPCM_BLOCK = 256;
-static constexpr size_t ADPCM_SAMPLES = 505;
+static constexpr size_t FRAME_SAMPLES = 320;  // 20 ms
+static constexpr int OPUS_BITRATE = 14000;
+static constexpr uint32_t FRAMES_PER_PART = 1500;  // 30 s
 static constexpr size_t HEADER_BYTES = 16;
-static constexpr size_t MIN_FREE_FS = 64 * 1024;
-static constexpr uint32_t BYTES_PER_SEC = SAMPLE_RATE * ADPCM_BLOCK / ADPCM_SAMPLES;  // ~8.1 KB/s
+static constexpr size_t MIN_FREE_FS = 48 * 1024;
+static constexpr uint32_t BYTES_PER_SEC = OPUS_BITRATE / 8 + 100;  // + 2 bytes de longitud por paquete
 static constexpr uint32_t SCREEN_DIM_MS = 20000;
 static constexpr const char* REC_DIR = "/r";
 static constexpr const char* DEVICE_NAME = "Grabadora-S3";
@@ -42,6 +48,16 @@ static constexpr const char* SVC_UUID = "9a1f0001-6c3b-4f43-9b6e-6a8f4c1d2e01";
 static constexpr const char* CMD_UUID = "9a1f0002-6c3b-4f43-9b6e-6a8f4c1d2e01";
 static constexpr const char* RESP_UUID = "9a1f0003-6c3b-4f43-9b6e-6a8f4c1d2e01";
 static constexpr const char* DATA_UUID = "9a1f0004-6c3b-4f43-9b6e-6a8f4c1d2e01";
+
+// Paleta
+static constexpr uint32_t C_BG = 0x101010;
+static constexpr uint32_t C_PANEL = 0x262626;
+static constexpr uint32_t C_TEXT = 0xF2F2F2;
+static constexpr uint32_t C_MUTED = 0x8A8A8F;
+static constexpr uint32_t C_RED = 0xFF4D3A;
+static constexpr uint32_t C_BLUE = 0x4DA3FF;
+static constexpr uint32_t C_GREEN = 0x4CD07D;
+static constexpr uint32_t C_AMBER = 0xFFB020;
 
 static Preferences prefs;
 static StreamBufferHandle_t ring;
@@ -59,6 +75,7 @@ static volatile bool stopRequested = false;
 static volatile bool storageFull = false;
 static volatile bool abortTransfer = false;
 static volatile uint32_t xferDone = 0, xferTotal = 0;
+static volatile uint16_t writingPart = 0;  // parte abierta por el writer (0 = ninguna)
 static char recName[16] = "";
 static uint32_t recStartMs = 0;
 static float micLevel = 0;
@@ -66,55 +83,6 @@ static float micLevel = 0;
 static uint32_t lastActivityMs = 0;
 static bool screenDim = false;
 static bool showInfo = false;
-
-// ---------------------------------------------------------------- IMA ADPCM
-
-static const int16_t STEP_TABLE[89] = {
-  7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
-  107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
-  876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871,
-  5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623,
-  27086, 29794, 32767};
-static const int8_t INDEX_TABLE[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
-
-struct AdpcmState {
-  int32_t predictor = 0;
-  int32_t index = 0;
-};
-
-static uint8_t adpcmEncodeSample(AdpcmState& st, int16_t sample) {
-  int32_t step = STEP_TABLE[st.index];
-  int32_t diff = sample - st.predictor;
-  uint8_t code = 0;
-  if (diff < 0) {
-    code = 8;
-    diff = -diff;
-  }
-  int32_t delta = step >> 3;
-  if (diff >= step) { code |= 4; diff -= step; delta += step; }
-  step >>= 1;
-  if (diff >= step) { code |= 2; diff -= step; delta += step; }
-  step >>= 1;
-  if (diff >= step) { code |= 1; delta += step; }
-  st.predictor += (code & 8) ? -delta : delta;
-  st.predictor = std::max<int32_t>(-32768, std::min<int32_t>(32767, st.predictor));
-  st.index = std::max<int32_t>(0, std::min<int32_t>(88, st.index + INDEX_TABLE[code]));
-  return code;
-}
-
-// 505 muestras -> 256 bytes: cabecera (muestra inicial, índice) + 504 nibbles
-static void adpcmEncodeBlock(AdpcmState& st, const int16_t* pcm, uint8_t* out) {
-  st.predictor = pcm[0];
-  out[0] = pcm[0] & 0xFF;
-  out[1] = (pcm[0] >> 8) & 0xFF;
-  out[2] = st.index;
-  out[3] = 0;
-  for (size_t i = 0; i < 252; i++) {
-    uint8_t lo = adpcmEncodeSample(st, pcm[1 + 2 * i]);
-    uint8_t hi = adpcmEncodeSample(st, pcm[2 + 2 * i]);
-    out[4 + i] = lo | (hi << 4);
-  }
-}
 
 // ---------------------------------------------------------------- utilidades
 
@@ -130,38 +98,55 @@ static bool timeValid() { return time(nullptr) > 1700000000; }
 
 static uint32_t freeBytes() { return LittleFS.totalBytes() - LittleFS.usedBytes(); }
 
-struct RecInfo {
-  String name;
+static void setLed(bool on) { M5.Power.M5pm1.setLedEnLevel(on); }
+
+static String partFileName(const char* rec, uint16_t part) {
+  char buf[40];
+  snprintf(buf, sizeof(buf), "%s/%s_%04u.opu", REC_DIR, rec, part);
+  return buf;
+}
+
+struct PartInfo {
+  String id;  // R000012_0003
   uint32_t size;
   uint32_t epoch;
 };
 
-static void listRecordings(std::vector<RecInfo>& out) {
+// Partes cerradas, listas para enviar (excluye la que se está escribiendo)
+static void listParts(std::vector<PartInfo>& out) {
   out.clear();
+  String writing = writingPart ? partFileName(recName, writingPart) : String();
+  writing = writing.substring(writing.lastIndexOf('/') + 1);
   xSemaphoreTake(fsMutex, portMAX_DELAY);
   File dir = LittleFS.open(REC_DIR);
   if (dir) {
     for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
       String n = f.name();
-      if (n.endsWith(".adp")) {
-        n = n.substring(0, n.length() - 4);
+      if (n.endsWith(".opu") && n != writing) {
         uint8_t hdr[HEADER_BYTES] = {0};
         f.read(hdr, sizeof(hdr));
         uint32_t epoch;
         memcpy(&epoch, hdr + 8, 4);
-        if (!(recording && n == recName)) out.push_back({n, (uint32_t)f.size(), epoch});
+        out.push_back({n.substring(0, n.length() - 4), (uint32_t)f.size(), epoch});
       }
       f.close();
     }
     dir.close();
   }
   xSemaphoreGive(fsMutex);
-  std::sort(out.begin(), out.end(), [](const RecInfo& a, const RecInfo& b) { return a.name < b.name; });
+  std::sort(out.begin(), out.end(), [](const PartInfo& a, const PartInfo& b) { return a.id < b.id; });
+}
+
+static uint32_t pendingSeconds(const std::vector<PartInfo>& parts) {
+  uint32_t bytes = 0;
+  for (auto& p : parts) bytes += p.size;
+  return bytes / BYTES_PER_SEC;
 }
 
 // ---------------------------------------------------------------- BLE
 
 static void sendLine(const String& line) {
+  Serial.println(line);
   if (!bleConnected) return;
   String s = line + "\n";
   size_t chunk = std::max<int>(20, bleMtu - 3);
@@ -175,14 +160,18 @@ static void sendLine(const String& line) {
 }
 
 static String statusJson() {
-  std::vector<RecInfo> recs;
-  listRecordings(recs);
-  char buf[200];
+  std::vector<PartInfo> parts;
+  listParts(parts);
+  bool active = recording || stopRequested;
+  char buf[256];
   snprintf(buf, sizeof(buf),
-           "{\"t\":\"status\",\"rec\":%s,\"secs\":%lu,\"bat\":%d,\"chg\":%s,\"free\":%lu,\"freeSecs\":%lu,\"n\":%u}",
-           recording ? "true" : "false", recording ? (unsigned long)((millis() - recStartMs) / 1000) : 0UL,
-           (int)M5.Power.getBatteryLevel(), M5.Power.isCharging() ? "true" : "false", (unsigned long)freeBytes(),
-           (unsigned long)(freeBytes() / BYTES_PER_SEC), (unsigned)recs.size());
+           "{\"t\":\"status\",\"rec\":%s,\"recId\":\"%s\",\"secs\":%lu,\"bat\":%d,\"chg\":%s,\"free\":%lu,"
+           "\"freeSecs\":%lu,\"n\":%u,\"pendingSecs\":%lu}",
+           recording ? "true" : "false", active ? recName : "",
+           recording ? (unsigned long)((millis() - recStartMs) / 1000) : 0UL, (int)M5.Power.getBatteryLevel(),
+           M5.Power.isCharging() ? "true" : "false", (unsigned long)freeBytes(),
+           (unsigned long)(freeBytes() / BYTES_PER_SEC), (unsigned)parts.size(),
+           (unsigned long)pendingSeconds(parts));
   return buf;
 }
 
@@ -209,19 +198,17 @@ class CmdCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
-static void startRecording();
-static void stopRecording();
 static volatile int pendingRecCmd = -1;  // rec 1/0 desde el móvil, se ejecuta en loop()
 
-static void sendFile(const String& name, uint32_t offset) {
-  String path = String(REC_DIR) + "/" + name + ".adp";
+static void sendFile(const String& id, uint32_t offset) {
+  String path = String(REC_DIR) + "/" + id + ".opu";
   xSemaphoreTake(fsMutex, portMAX_DELAY);
   File f = LittleFS.open(path, "r");
   uint32_t size = f ? f.size() : 0;
   if (f && offset) f.seek(offset);
   xSemaphoreGive(fsMutex);
   if (!f) {
-    sendLine("{\"t\":\"error\",\"msg\":\"no existe " + name + "\"}");
+    sendLine("{\"t\":\"error\",\"msg\":\"no existe " + id + "\"}");
     return;
   }
   abortTransfer = false;
@@ -246,7 +233,50 @@ static void sendFile(const String& name, uint32_t offset) {
   xSemaphoreGive(fsMutex);
   xferTotal = 0;
   if (!abortTransfer && bleConnected)
-    sendLine("{\"t\":\"done\",\"id\":\"" + name + "\",\"size\":" + String(size) + "}");
+    sendLine("{\"t\":\"done\",\"id\":\"" + id + "\",\"size\":" + String(size) + "}");
+}
+
+static void handleCommand(String cmd) {
+  cmd.trim();
+  if (cmd == "list") {
+    std::vector<PartInfo> parts;
+    listParts(parts);
+    String out = "{\"t\":\"list\",\"files\":[";
+    for (size_t i = 0; i < parts.size(); i++) {
+      if (i) out += ",";
+      out += "{\"id\":\"" + parts[i].id + "\",\"size\":" + String(parts[i].size) +
+             ",\"epoch\":" + String(parts[i].epoch) + "}";
+    }
+    sendLine(out + "]}");
+  } else if (cmd.startsWith("get ")) {
+    int sp = cmd.indexOf(' ', 4);
+    String id = sp > 0 ? cmd.substring(4, sp) : cmd.substring(4);
+    uint32_t offset = sp > 0 ? cmd.substring(sp + 1).toInt() : 0;
+    sendFile(id, offset);
+    return;
+  } else if (cmd.startsWith("del ")) {
+    String id = cmd.substring(4);
+    xSemaphoreTake(fsMutex, portMAX_DELAY);
+    bool ok = LittleFS.remove(String(REC_DIR) + "/" + id + ".opu");
+    xSemaphoreGive(fsMutex);
+    sendLine("{\"t\":\"del\",\"id\":\"" + id + "\",\"ok\":" + (ok ? "true" : "false") + "}");
+  } else if (cmd.startsWith("time ")) {
+    time_t epoch = (time_t)cmd.substring(5).toInt();
+    struct timeval tv = {epoch, 0};
+    settimeofday(&tv, nullptr);
+    if (M5.Rtc.isEnabled()) {
+      struct tm t;
+      gmtime_r(&epoch, &t);
+      M5.Rtc.setDateTime(&t);
+    }
+  } else if (cmd == "rec 1") {
+    pendingRecCmd = 1;
+  } else if (cmd == "rec 0") {
+    pendingRecCmd = 0;
+  } else if (cmd == "led 1" || cmd == "led 0") {  // depuración por USB
+    setLed(cmd == "led 1");
+  }
+  sendLine(statusJson());
 }
 
 static void cmdTask(void*) {
@@ -256,44 +286,8 @@ static void cmdTask(void*) {
     if (xQueueReceive(cmdQueue, &raw, pdMS_TO_TICKS(250)) == pdTRUE) {
       String cmd(raw);
       free(raw);
-      cmd.trim();
       touchActivity();
-      if (cmd == "list") {
-        std::vector<RecInfo> recs;
-        listRecordings(recs);
-        String out = "{\"t\":\"list\",\"files\":[";
-        for (size_t i = 0; i < recs.size(); i++) {
-          if (i) out += ",";
-          out += "{\"id\":\"" + recs[i].name + "\",\"size\":" + String(recs[i].size) +
-                 ",\"epoch\":" + String(recs[i].epoch) + "}";
-        }
-        sendLine(out + "]}");
-      } else if (cmd.startsWith("get ")) {
-        int sp = cmd.indexOf(' ', 4);
-        String name = sp > 0 ? cmd.substring(4, sp) : cmd.substring(4);
-        uint32_t offset = sp > 0 ? cmd.substring(sp + 1).toInt() : 0;
-        sendFile(name, offset);
-      } else if (cmd.startsWith("del ")) {
-        String name = cmd.substring(4);
-        xSemaphoreTake(fsMutex, portMAX_DELAY);
-        bool ok = LittleFS.remove(String(REC_DIR) + "/" + name + ".adp");
-        xSemaphoreGive(fsMutex);
-        sendLine("{\"t\":\"del\",\"id\":\"" + name + "\",\"ok\":" + (ok ? "true" : "false") + "}");
-      } else if (cmd.startsWith("time ")) {
-        time_t epoch = (time_t)cmd.substring(5).toInt();
-        struct timeval tv = {epoch, 0};
-        settimeofday(&tv, nullptr);
-        if (M5.Rtc.isEnabled()) {
-          struct tm t;
-          gmtime_r(&epoch, &t);
-          M5.Rtc.setDateTime(&t);
-        }
-      } else if (cmd == "rec 1") {
-        pendingRecCmd = 1;
-      } else if (cmd == "rec 0") {
-        pendingRecCmd = 0;
-      }
-      if (!cmd.startsWith("get ")) sendLine(statusJson());
+      handleCommand(cmd);
     }
     if (bleConnected && millis() - lastStatus > 1000) {
       lastStatus = millis();
@@ -321,14 +315,23 @@ static void setupBle() {
   adv->start();
 }
 
-// ---------------------------------------------------------------- writer
+// ---------------------------------------------------------------- writer (Opus)
 
 static void writerTask(void*) {
-  static int16_t pcm[ADPCM_SAMPLES];
-  static uint8_t out[ADPCM_BLOCK * 16];
+  static int16_t pcm[FRAME_SAMPLES];
+  static uint8_t out[4096];
   size_t pcmFill = 0, outFill = 0;
-  AdpcmState st;
+  uint32_t partFrames = 0;
+  uint16_t part = 0;
+  uint32_t recEpoch = 0;
   File file;
+
+  int err;
+  OpusEncoder* enc = opus_encoder_create(SAMPLE_RATE, 1, OPUS_APPLICATION_VOIP, &err);
+  opus_encoder_ctl(enc, OPUS_SET_BITRATE(OPUS_BITRATE));
+  opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(3));
+  opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+  opus_encoder_ctl(enc, OPUS_SET_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
 
   auto flushOut = [&]() {
     if (!outFill) return;
@@ -338,36 +341,57 @@ static void writerTask(void*) {
     xSemaphoreGive(fsMutex);
     outFill = 0;
   };
+  auto closePart = [&]() {
+    flushOut();
+    xSemaphoreTake(fsMutex, portMAX_DELAY);
+    if (file) file.close();
+    xSemaphoreGive(fsMutex);
+    file = File();
+    writingPart = 0;
+  };
+  auto openPart = [&]() {
+    part++;
+    partFrames = 0;
+    writingPart = part;
+    xSemaphoreTake(fsMutex, portMAX_DELAY);
+    file = LittleFS.open(partFileName(recName, part), "w");
+    uint8_t hdr[HEADER_BYTES] = {'G', 'R', 'B', '2'};
+    uint32_t rate = SAMPLE_RATE;
+    memcpy(hdr + 4, &rate, 4);
+    memcpy(hdr + 8, &recEpoch, 4);
+    memcpy(hdr + 12, &part, 2);
+    if (file) file.write(hdr, sizeof(hdr));
+    xSemaphoreGive(fsMutex);
+  };
 
   for (;;) {
-    if (recording && !file) {
-      xSemaphoreTake(fsMutex, portMAX_DELAY);
-      file = LittleFS.open(String(REC_DIR) + "/" + recName + ".adp", "w");
-      uint8_t hdr[HEADER_BYTES] = {'G', 'R', 'B', '1'};
-      uint32_t rate = SAMPLE_RATE, epoch = timeValid() ? (uint32_t)time(nullptr) : 0;
-      memcpy(hdr + 4, &rate, 4);
-      memcpy(hdr + 8, &epoch, 4);
-      if (file) file.write(hdr, sizeof(hdr));
-      xSemaphoreGive(fsMutex);
-      st = AdpcmState();
+    if (recording && !file && !writingPart && part == 0) {
+      recEpoch = timeValid() ? (uint32_t)time(nullptr) : 0;
+      opus_encoder_ctl(enc, OPUS_RESET_STATE);
       pcmFill = outFill = 0;
+      openPart();
     }
-    size_t want = (ADPCM_SAMPLES - pcmFill) * sizeof(int16_t);
+    size_t want = (FRAME_SAMPLES - pcmFill) * sizeof(int16_t);
     size_t n = xStreamBufferReceive(ring, (uint8_t*)(pcm + pcmFill), want, pdMS_TO_TICKS(100));
     pcmFill += n / sizeof(int16_t);
-    if (pcmFill == ADPCM_SAMPLES) {
-      adpcmEncodeBlock(st, pcm, out + outFill);
-      outFill += ADPCM_BLOCK;
+    if (pcmFill == FRAME_SAMPLES) {
       pcmFill = 0;
-      if (outFill == sizeof(out)) flushOut();
+      if (outFill + 2 + 400 > sizeof(out)) flushOut();
+      int len = opus_encode(enc, pcm, FRAME_SAMPLES, out + outFill + 2, 400);
+      if (len > 0) {
+        uint16_t l = len;
+        memcpy(out + outFill, &l, 2);
+        outFill += 2 + len;
+      }
+      if (++partFrames >= FRAMES_PER_PART && recording) {
+        closePart();
+        openPart();
+      }
     }
     if (n == 0 && stopRequested && !recording) {
-      // El micro ya paró y el ring está vacío: cerrar el fichero (se descarta el bloque incompleto)
-      flushOut();
-      xSemaphoreTake(fsMutex, portMAX_DELAY);
-      if (file) file.close();
-      xSemaphoreGive(fsMutex);
-      file = File();
+      // El micro ya paró y el ring está vacío: cerrar la última parte
+      closePart();
+      part = 0;
       pcmFill = 0;
       stopRequested = false;
     }
@@ -389,6 +413,7 @@ static void startRecording() {
   recStartMs = millis();
   xStreamBufferReset(ring);
   recording = true;
+  setLed(true);
   M5.Mic.begin();
 }
 
@@ -398,6 +423,7 @@ static void stopRecording() {
   M5.Mic.end();
   recording = false;
   stopRequested = true;
+  setLed(false);
 }
 
 static void pumpMic() {
@@ -415,99 +441,151 @@ static void pumpMic() {
     xStreamBufferSend(ring, done, BLOCK_SAMPLES * sizeof(int16_t), 0);
     int32_t peak = 0;
     for (size_t i = 0; i < BLOCK_SAMPLES; i += 4) peak = std::max<int32_t>(peak, abs(done[i]));
-    micLevel = micLevel * 0.6f + (peak / 32768.0f) * 0.4f;
+    float lvl = std::min(1.0f, peak / 12000.0f);
+    micLevel = lvl > micLevel ? lvl : micLevel * 0.85f + lvl * 0.15f;
   }
   idx = (idx + 1) % NUM_BLOCKS;
 }
 
 // ---------------------------------------------------------------- pantalla
 
-static String fmtMinutes(uint32_t secs) {
-  return secs >= 3600 ? String(secs / 3600) + " h " + String((secs % 3600) / 60) + " min"
-                      : String(secs / 60) + " min";
+static String fmtDuration(uint32_t secs) {
+  if (secs >= 3600) return String(secs / 3600) + " h " + String((secs % 3600) / 60) + " min";
+  return String(secs / 60) + " min";
+}
+
+static void drawBattery(M5Canvas& c, int x, int y, int level, bool charging) {
+  uint32_t col = charging ? C_GREEN : level <= 15 ? C_RED : C_TEXT;
+  c.drawRoundRect(x, y, 24, 12, 3, C_MUTED);
+  c.fillRect(x + 24, y + 3, 2, 6, C_MUTED);
+  c.fillRoundRect(x + 2, y + 2, std::max(1, 20 * level / 100), 8, 1, col);
+  c.setTextDatum(middle_right);
+  c.setTextColor(C_MUTED);
+  c.setFont(&fonts::Font0);
+  c.drawString(String(level) + "%", x - 4, y + 6);
+}
+
+static void drawBluetooth(M5Canvas& c, int x, int y, bool on) {
+  uint32_t col = on ? C_BLUE : C_MUTED;
+  c.drawLine(x, y + 3, x + 6, y + 9, col);
+  c.drawLine(x + 6, y + 9, x + 3, y + 12, col);
+  c.drawLine(x + 3, y, x + 3, y + 12, col);
+  c.drawLine(x + 3, y, x + 6, y + 3, col);
+  c.drawLine(x + 6, y + 3, x, y + 9, col);
+  c.setTextDatum(middle_left);
+  c.setFont(&fonts::Font0);
+  c.setTextColor(col);
+  c.drawString(on ? "Movil" : "", x + 11, y + 6);
 }
 
 static void drawUi() {
   static uint32_t last = 0;
-  static size_t recCount = 0;
-  static uint32_t lastCount = 0;
-  if (millis() - last < 200) return;
+  static std::vector<PartInfo> parts;
+  static uint32_t lastList = 0;
+  if (millis() - last < 100) return;
   last = millis();
-  if (millis() - lastCount > 2000) {
-    std::vector<RecInfo> recs;
-    listRecordings(recs);
-    recCount = recs.size();
-    lastCount = millis();
+  if (millis() - lastList > 1500) {
+    listParts(parts);
+    lastList = millis();
   }
+  uint32_t freeSecs = freeBytes() / BYTES_PER_SEC;
+  uint32_t pendSecs = pendingSeconds(parts);
 
   auto& d = M5.Display;
-  static M5Canvas canvas(&d);
-  if (!canvas.getBuffer()) canvas.createSprite(d.width(), d.height());
-  canvas.fillScreen(TFT_BLACK);
-  canvas.setFont(&fonts::Font2);
+  static M5Canvas c(&d);
+  if (!c.getBuffer()) c.createSprite(d.width(), d.height());
+  const int W = d.width(), H = d.height();
+  c.fillScreen(C_BG);
 
-  // Barra superior: Bluetooth, batería
-  canvas.setTextDatum(top_left);
-  canvas.setTextColor(bleConnected ? TFT_CYAN : TFT_DARKGREY);
-  canvas.drawString(bleConnected ? "Movil conectado" : "Bluetooth", 4, 2);
-  canvas.setTextDatum(top_right);
-  canvas.setTextColor(M5.Power.isCharging() ? TFT_GREEN : TFT_WHITE);
-  canvas.drawString(String(M5.Power.getBatteryLevel()) + "%", d.width() - 4, 2);
+  // Barra superior
+  drawBluetooth(c, 8, 6, bleConnected);
+  drawBattery(c, W - 32, 6, M5.Power.getBatteryLevel(), M5.Power.isCharging());
 
-  canvas.setTextDatum(middle_center);
   if (showInfo) {
-    canvas.setTextColor(TFT_WHITE);
-    canvas.drawString(String(recCount) + " grabaciones en memoria", d.width() / 2, 45);
-    canvas.drawString("Libre: " + fmtMinutes(freeBytes() / BYTES_PER_SEC), d.width() / 2, 68);
-    char t[32] = "Hora sin sincronizar";
+    c.setFont(&fonts::FreeSans9pt7b);
+    c.setTextDatum(middle_left);
+    auto row = [&](int y, const char* label, const String& value) {
+      c.setTextColor(C_MUTED);
+      c.drawString(label, 12, y);
+      c.setTextColor(C_TEXT);
+      c.setTextDatum(middle_right);
+      c.drawString(value, W - 12, y);
+      c.setTextDatum(middle_left);
+    };
+    char t[24] = "sin hora";
     if (timeValid()) {
       time_t now = time(nullptr);
       struct tm lt;
       localtime_r(&now, &lt);
       strftime(t, sizeof(t), "%d/%m %H:%M", &lt);
     }
-    canvas.drawString(t, d.width() / 2, 91);
+    row(42, "Pendiente", pendSecs ? fmtDuration(std::max<uint32_t>(pendSecs, 60)) : String("nada"));
+    row(68, "Libre", fmtDuration(freeSecs));
+    row(94, "Hora", t);
   } else if (recording) {
     uint32_t s = (millis() - recStartMs) / 1000;
     char t[16];
     if (s >= 3600) snprintf(t, sizeof(t), "%lu:%02lu:%02lu", s / 3600UL, (s / 60) % 60UL, s % 60UL);
     else snprintf(t, sizeof(t), "%02lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
-    if ((millis() / 500) % 2) canvas.fillCircle(16, 58, 8, TFT_RED);
-    canvas.setTextColor(TFT_WHITE);
-    canvas.setFont(&fonts::Font7);
-    canvas.setTextSize(s >= 3600 ? 0.7f : 1.0f);
-    canvas.drawString(t, d.width() / 2 + 10, 58);
-    canvas.setTextSize(1);
-    int w = std::min(1.0f, micLevel * 3.0f) * (d.width() - 20);
-    canvas.fillRect(10, 94, w, 6, micLevel > 0.3f ? TFT_ORANGE : TFT_GREEN);
+
+    // Píldora REC
+    bool blink = (millis() / 600) % 2;
+    c.fillRoundRect(W / 2 - 28, 24, 56, 18, 9, C_RED);
+    c.fillCircle(W / 2 - 16, 33, 4, blink ? C_TEXT : C_RED);
+    c.setFont(&fonts::FreeSansBold9pt7b);
+    c.setTextDatum(middle_left);
+    c.setTextColor(C_TEXT);
+    c.drawString("REC", W / 2 - 8, 33);
+
+    c.setFont(&fonts::FreeSansBold24pt7b);
+    c.setTextDatum(middle_center);
+    c.setTextColor(C_TEXT);
+    c.drawString(t, W / 2, 70);
+
+    // Medidor de nivel en barras
+    const int bars = 24, bw = 6, gap = 3, total = bars * (bw + gap) - gap;
+    int x0 = (W - total) / 2, lit = micLevel * bars;
+    for (int i = 0; i < bars; i++) {
+      uint32_t col = i >= lit ? C_PANEL : i > bars * 0.8 ? C_RED : i > bars * 0.55 ? C_AMBER : C_GREEN;
+      c.fillRoundRect(x0 + i * (bw + gap), 98, bw, 10, 2, col);
+    }
   } else if (xferTotal) {
-    canvas.setTextColor(TFT_CYAN);
-    canvas.setFont(&fonts::FreeSansBold12pt7b);
-    canvas.drawString("Enviando", d.width() / 2, 50);
-    int w = (uint64_t)xferDone * (d.width() - 20) / xferTotal;
-    canvas.drawRect(10, 78, d.width() - 20, 10, TFT_DARKGREY);
-    canvas.fillRect(10, 78, w, 10, TFT_CYAN);
+    c.setFont(&fonts::FreeSansBold12pt7b);
+    c.setTextDatum(middle_center);
+    c.setTextColor(C_BLUE);
+    c.drawString("Pasando al movil", W / 2, 54);
+    int w = (uint64_t)xferDone * (W - 40) / xferTotal;
+    c.fillRoundRect(20, 78, W - 40, 8, 4, C_PANEL);
+    c.fillRoundRect(20, 78, std::max(8, w), 8, 4, C_BLUE);
   } else {
-    canvas.setTextColor(TFT_WHITE);
-    canvas.setFont(&fonts::FreeSansBold12pt7b);
-    canvas.drawString(stopRequested ? "Guardando..." : "Listo", d.width() / 2, 52);
-    canvas.setFont(&fonts::Font2);
-    canvas.setTextColor(TFT_LIGHTGREY);
-    canvas.drawString("A: grabar   B: info", d.width() / 2, 84);
+    c.fillCircle(W / 2, 52, 22, C_PANEL);
+    c.fillCircle(W / 2, 52, 12, stopRequested ? C_AMBER : C_RED);
+    c.setFont(&fonts::FreeSans9pt7b);
+    c.setTextDatum(middle_center);
+    c.setTextColor(C_MUTED);
+    c.drawString(stopRequested ? "Guardando..." : "Pulsa A para grabar", W / 2, 95);
   }
 
-  canvas.setFont(&fonts::Font2);
-  canvas.setTextDatum(bottom_center);
+  // Pie
+  c.setFont(&fonts::Font0);
+  c.setTextDatum(bottom_center);
+  String foot;
+  uint32_t footCol = C_MUTED;
   if (storageFull) {
-    canvas.setTextColor(TFT_RED);
-    canvas.drawString("MEMORIA LLENA", d.width() / 2, d.height() - 2);
+    foot = "MEMORIA LLENA - conecta el movil";
+    footCol = C_RED;
+  } else if (recording) {
+    foot = bleConnected ? "Pasando al movil en directo" : "Quedan " + fmtDuration(freeSecs);
+    footCol = bleConnected ? C_BLUE : (freeSecs < 300 ? C_AMBER : C_MUTED);
+  } else if (pendSecs) {
+    foot = fmtDuration(std::max<uint32_t>(pendSecs, 60)) + " por pasar  -  " + fmtDuration(freeSecs) + " libres";
+    footCol = C_AMBER;
   } else {
-    canvas.setTextColor(recCount ? TFT_YELLOW : TFT_DARKGREY);
-    String bottom = recCount ? String(recCount) + " sin pasar al movil" : String("Todo en el movil");
-    canvas.drawString(bottom + " - " + fmtMinutes(freeBytes() / BYTES_PER_SEC) + " libres", d.width() / 2,
-                      d.height() - 2);
+    foot = fmtDuration(freeSecs) + " libres";
   }
-  canvas.pushSprite(0, 0);
+  c.setTextColor(footCol);
+  c.drawString(foot, W / 2, H - 4);
+  c.pushSprite(0, 0);
 }
 
 // ---------------------------------------------------------------- setup / loop
@@ -520,6 +598,7 @@ void setup() {
   Serial.begin(115200);
   M5.Display.setRotation(1);
   M5.Display.setBrightness(128);
+  setLed(false);
 
   auto micCfg = M5.Mic.config();
   micCfg.sample_rate = SAMPLE_RATE;
@@ -530,10 +609,10 @@ void setup() {
   micCfg.task_priority = 3;
   M5.Mic.config(micCfg);
 
-  setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+  setenv("TZ", "UTC0", 1);
   tzset();
   if (M5.Rtc.isEnabled()) {
-    auto dt = M5.Rtc.getDateTime();
+    auto dt = M5.Rtc.getDateTime();  // el RTC guarda UTC
     struct tm t = {};
     t.tm_year = dt.date.year - 1900;
     t.tm_mon = dt.date.month - 1;
@@ -541,14 +620,11 @@ void setup() {
     t.tm_hour = dt.time.hours;
     t.tm_min = dt.time.minutes;
     t.tm_sec = dt.time.seconds;
-    // El RTC guarda UTC: mktime interpreta hora local, se compensa con la zona actual
-    setenv("TZ", "UTC0", 1);
-    tzset();
     struct timeval tv = {mktime(&t), 0};
-    setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
-    tzset();
     if (tv.tv_sec > 1700000000) settimeofday(&tv, nullptr);
   }
+  setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+  tzset();
 
   fsMutex = xSemaphoreCreateMutex();
   if (!LittleFS.begin(true)) Serial.println("LittleFS falló");
@@ -562,7 +638,7 @@ void setup() {
 
   cmdQueue = xQueueCreate(8, sizeof(char*));
   setupBle();
-  xTaskCreatePinnedToCore(writerTask, "writer", 6144, nullptr, 4, nullptr, 0);
+  xTaskCreatePinnedToCore(writerTask, "writer", 16384, nullptr, 4, nullptr, 0);
   xTaskCreatePinnedToCore(cmdTask, "cmd", 8192, nullptr, 2, nullptr, 0);
   touchActivity();
 }
@@ -584,6 +660,12 @@ void loop() {
     if (pendingRecCmd == 1) startRecording();
     else stopRecording();
     pendingRecCmd = -1;
+  }
+  // Comandos por USB para depurar (mismos que por BLE)
+  if (Serial.available()) {
+    String line = Serial.readStringUntil('\n');
+    char* copy = strdup(line.c_str());
+    if (xQueueSend(cmdQueue, &copy, 0) != pdTRUE) free(copy);
   }
 
   if (storageFull && recording) stopRecording();

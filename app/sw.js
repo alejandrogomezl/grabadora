@@ -1,6 +1,6 @@
 // Funciona sin conexión: la app se sirve desde caché y se actualiza en segundo plano
-const CACHE = "grabadora-v1";
-const SHELL = ["./", "index.html", "style.css", "app.js", "ble.js", "adpcm.js", "ai.js", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
+const CACHE = "grabadora-v2";
+const SHELL = ["./", "index.html", "style.css", "app.js", "ble.js", "adpcm.js", "opus.js", "ai.js", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener("activate", e => e.waitUntil(

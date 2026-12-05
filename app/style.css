@@ -41,6 +41,8 @@ button:disabled { opacity: .5; }
 .item .t { font-weight: 600; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .item .m { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .badge { font-size: 11px; padding: 1px 8px; border-radius: 10px; background: var(--line); color: var(--muted); }
+.badge.live { background: var(--accent); color: #fff; }
+.cloud { color: var(--muted); font-size: 13px; }
 .badge.error { background: var(--accent-soft); color: var(--accent); }
 .empty { color: var(--muted); text-align: center; padding: 40px 16px; }
 
