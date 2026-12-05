@@ -27,6 +27,7 @@ button:disabled { opacity: .5; }
 .device-row { display: flex; align-items: center; gap: 12px; }
 .device-text { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .device-text span { color: var(--muted); font-size: 13px; }
+.diag { color: var(--muted); font-size: 11px; opacity: .8; }
 .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--line); flex: none; }
 .dot.on { background: var(--blue); }
 .dot.rec { background: var(--accent); animation: blink 1s infinite; }

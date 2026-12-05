@@ -16,7 +16,7 @@
 // de 20 ms, cada uno precedido de su longitud (u16 LE).
 //
 // Protocolo BLE (servicio SVC_UUID):
-//   CMD  (write)  texto:  list | get <parte> <offset> | del <parte> | time <epoch> | rec 1|0 | stop
+//   CMD  (write)  texto:  list | get <parte> <offset> [bytes] | del <parte> | time <epoch> | rec 1|0 | stop
 //   RESP (notify) líneas JSON terminadas en '\n' (pueden llegar troceadas)
 //   DATA (notify) [offset u32 LE][bytes del fichero]
 
@@ -69,12 +69,16 @@ static NimBLECharacteristic* respChr;
 static NimBLECharacteristic* dataChr;
 static volatile bool bleConnected = false;
 static volatile uint16_t bleMtu = 23;
+static volatile uint16_t mtuCap = 0;  // depuración: simular un móvil con paquetes pequeños
 
 static volatile bool recording = false;
 static volatile bool stopRequested = false;
 static volatile bool storageFull = false;
 static volatile bool abortTransfer = false;
 static volatile uint32_t xferDone = 0, xferTotal = 0;
+static volatile uint32_t lastXferMs = 0;     // para no parpadear entre partes
+static volatile uint32_t xferBytesSession = 0;
+static const char* resetReason = "?";
 static volatile uint16_t writingPart = 0;  // parte abierta por el writer (0 = ninguna)
 static char recName[16] = "";
 static uint32_t recStartMs = 0;
@@ -163,30 +167,40 @@ static String statusJson() {
   std::vector<PartInfo> parts;
   listParts(parts);
   bool active = recording || stopRequested;
-  char buf[256];
+  char buf[320];
   snprintf(buf, sizeof(buf),
            "{\"t\":\"status\",\"rec\":%s,\"recId\":\"%s\",\"secs\":%lu,\"bat\":%d,\"chg\":%s,\"free\":%lu,"
-           "\"freeSecs\":%lu,\"n\":%u,\"pendingSecs\":%lu}",
+           "\"freeSecs\":%lu,\"n\":%u,\"pendingSecs\":%lu,\"mtu\":%u,\"reset\":\"%s\",\"up\":%lu}",
            recording ? "true" : "false", active ? recName : "",
            recording ? (unsigned long)((millis() - recStartMs) / 1000) : 0UL, (int)M5.Power.getBatteryLevel(),
            M5.Power.isCharging() ? "true" : "false", (unsigned long)freeBytes(),
            (unsigned long)(freeBytes() / BYTES_PER_SEC), (unsigned)parts.size(),
-           (unsigned long)pendingSeconds(parts));
+           (unsigned long)pendingSeconds(parts), (unsigned)bleMtu, resetReason, (unsigned long)(millis() / 1000));
   return buf;
 }
 
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* s, NimBLEConnInfo& info) override {
     bleConnected = true;
-    s->updateConnParams(info.getConnHandle(), 6, 12, 0, 400);  // 7.5-15 ms para transferir rápido
+    xferBytesSession = 0;
+    Serial.printf("[ble] conectado %s intervalo=%u\n", info.getAddress().toString().c_str(), info.getConnInterval());
+    s->setDataLen(info.getConnHandle(), 251);                  // paquetes de enlace largos
+    s->updateConnParams(info.getConnHandle(), 6, 24, 0, 500);  // 7.5-30 ms: rápido y aceptado por Android
   }
-  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
+    Serial.printf("[ble] desconectado motivo=0x%x\n", reason);
     bleConnected = false;
     abortTransfer = true;
     bleMtu = 23;
     NimBLEDevice::startAdvertising();
   }
-  void onMTUChange(uint16_t mtu, NimBLEConnInfo&) override { bleMtu = mtu; }
+  void onMTUChange(uint16_t mtu, NimBLEConnInfo&) override {
+    Serial.printf("[ble] MTU=%u\n", mtu);
+    bleMtu = mtu;
+  }
+  void onConnParamsUpdate(NimBLEConnInfo& info) override {
+    Serial.printf("[ble] intervalo=%u x1.25ms\n", info.getConnInterval());
+  }
 };
 
 class CmdCallbacks : public NimBLECharacteristicCallbacks {
@@ -200,7 +214,9 @@ class CmdCallbacks : public NimBLECharacteristicCallbacks {
 
 static volatile int pendingRecCmd = -1;  // rec 1/0 desde el móvil, se ejecuta en loop()
 
-static void sendFile(const String& id, uint32_t offset) {
+// Envía [offset, offset+len) de una parte. Nunca se salta un paquete: si la cola BLE está
+// llena espera hasta que haya hueco (o se corte la conexión / llegue "stop").
+static void sendFile(const String& id, uint32_t offset, uint32_t len) {
   String path = String(REC_DIR) + "/" + id + ".opu";
   xSemaphoreTake(fsMutex, portMAX_DELAY);
   File f = LittleFS.open(path, "r");
@@ -211,29 +227,35 @@ static void sendFile(const String& id, uint32_t offset) {
     sendLine("{\"t\":\"error\",\"msg\":\"no existe " + id + "\"}");
     return;
   }
+  uint32_t end = len ? std::min(size, offset + len) : size;
   abortTransfer = false;
   xferTotal = size;
   xferDone = offset;
   static uint8_t pkt[520];
-  while (offset < size && bleConnected && !abortTransfer) {
-    size_t payload = std::min<size_t>(std::max<int>(20, bleMtu - 3) - 4, sizeof(pkt) - 4);
+  while (offset < end && bleConnected && !abortTransfer) {
+    size_t payload = std::min<size_t>({(size_t)std::max<int>(20, (mtuCap ? std::min(bleMtu, mtuCap) : bleMtu) - 3) - 4, sizeof(pkt) - 4, (size_t)(end - offset)});
     xSemaphoreTake(fsMutex, portMAX_DELAY);
     size_t n = f.read(pkt + 4, payload);
     xSemaphoreGive(fsMutex);
     if (n == 0) break;
     memcpy(pkt, &offset, 4);
-    int tries = 0;
-    while (!dataChr->notify(pkt, n + 4) && bleConnected && !abortTransfer && tries++ < 400)
-      vTaskDelay(pdMS_TO_TICKS(3));
+    while (!dataChr->notify(pkt, n + 4)) {
+      if (!bleConnected || abortTransfer) break;
+      vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    if (!bleConnected || abortTransfer) break;
     offset += n;
     xferDone = offset;
+    xferBytesSession += n;
+    lastXferMs = millis();
   }
   xSemaphoreTake(fsMutex, portMAX_DELAY);
   f.close();
   xSemaphoreGive(fsMutex);
   xferTotal = 0;
+  lastXferMs = millis();
   if (!abortTransfer && bleConnected)
-    sendLine("{\"t\":\"done\",\"id\":\"" + id + "\",\"size\":" + String(size) + "}");
+    sendLine("{\"t\":\"done\",\"id\":\"" + id + "\",\"size\":" + String(size) + ",\"end\":" + String(offset) + "}");
 }
 
 static void handleCommand(String cmd) {
@@ -249,10 +271,11 @@ static void handleCommand(String cmd) {
     }
     sendLine(out + "]}");
   } else if (cmd.startsWith("get ")) {
-    int sp = cmd.indexOf(' ', 4);
-    String id = sp > 0 ? cmd.substring(4, sp) : cmd.substring(4);
-    uint32_t offset = sp > 0 ? cmd.substring(sp + 1).toInt() : 0;
-    sendFile(id, offset);
+    // get <parte> [offset] [bytes]
+    char id[24] = "";
+    unsigned long offset = 0, len = 0;
+    sscanf(cmd.c_str() + 4, "%23s %lu %lu", id, &offset, &len);
+    sendFile(id, offset, len);
     return;
   } else if (cmd.startsWith("del ")) {
     String id = cmd.substring(4);
@@ -275,6 +298,11 @@ static void handleCommand(String cmd) {
     pendingRecCmd = 0;
   } else if (cmd == "led 1" || cmd == "led 0") {  // depuración por USB
     setLed(cmd == "led 1");
+  } else if (cmd.startsWith("mtucap ")) {
+    mtuCap = cmd.substring(7).toInt();
+  } else if (cmd == "drop") {  // depuración: simula que el móvil pierde la conexión
+    auto server = NimBLEDevice::getServer();
+    for (auto h : server->getPeerDevices()) server->disconnect(h);
   }
   sendLine(statusJson());
 }
@@ -286,6 +314,7 @@ static void cmdTask(void*) {
     if (xQueueReceive(cmdQueue, &raw, pdMS_TO_TICKS(250)) == pdTRUE) {
       String cmd(raw);
       free(raw);
+      if (!cmd.startsWith("get") && !cmd.startsWith("stop")) Serial.printf("[cmd] %s\n", cmd.c_str());
       touchActivity();
       handleCommand(cmd);
     }
@@ -549,14 +578,23 @@ static void drawUi() {
       uint32_t col = i >= lit ? C_PANEL : i > bars * 0.8 ? C_RED : i > bars * 0.55 ? C_AMBER : C_GREEN;
       c.fillRoundRect(x0 + i * (bw + gap), 98, bw, 10, 2, col);
     }
-  } else if (xferTotal) {
+  } else if (bleConnected && (xferTotal || millis() - lastXferMs < 3000)) {
+    // Progreso global (lo que queda por pasar), no por parte: así no salta entre partes
+    static uint32_t startPending = 0;
+    uint32_t pendBytes = 0;
+    for (auto& p : parts) pendBytes += p.size;
+    if (pendBytes > startPending || !startPending) startPending = std::max<uint32_t>(pendBytes, 1);
     c.setFont(&fonts::FreeSansBold12pt7b);
     c.setTextDatum(middle_center);
     c.setTextColor(C_BLUE);
-    c.drawString("Pasando al movil", W / 2, 54);
-    int w = (uint64_t)xferDone * (W - 40) / xferTotal;
-    c.fillRoundRect(20, 78, W - 40, 8, 4, C_PANEL);
-    c.fillRoundRect(20, 78, std::max(8, w), 8, 4, C_BLUE);
+    c.drawString("Pasando al movil", W / 2, 50);
+    int w = (uint64_t)(startPending - std::min(pendBytes, startPending)) * (W - 40) / startPending;
+    c.fillRoundRect(20, 72, W - 40, 8, 4, C_PANEL);
+    c.fillRoundRect(20, 72, std::max(8, w), 8, 4, C_BLUE);
+    c.setFont(&fonts::Font0);
+    c.setTextColor(C_MUTED);
+    c.drawString(String(pendBytes / 1024) + " KB pendientes", W / 2, 92);
+    if (!pendBytes) startPending = 0;
   } else {
     c.fillCircle(W / 2, 52, 22, C_PANEL);
     c.fillCircle(W / 2, 52, 12, stopRequested ? C_AMBER : C_RED);
@@ -599,6 +637,15 @@ void setup() {
   M5.Display.setRotation(1);
   M5.Display.setBrightness(128);
   setLed(false);
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: resetReason = "encendido"; break;
+    case ESP_RST_SW: resetReason = "software"; break;
+    case ESP_RST_PANIC: resetReason = "fallo"; break;
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: resetReason = "watchdog"; break;
+    case ESP_RST_BROWNOUT: resetReason = "bateria"; break;
+    default: resetReason = "otro"; break;
+  }
+  Serial.printf("[boot] motivo=%s\n", resetReason);
 
   auto micCfg = M5.Mic.config();
   micCfg.sample_rate = SAMPLE_RATE;

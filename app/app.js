@@ -124,11 +124,15 @@ function renderDevice() {
   if (!on) {
     $("#devTitle").textContent = "StickS3 desconectado";
     $("#devSub").textContent = "Pulsa conectar con la grabadora encendida cerca";
+    $("#devDiag").textContent = "";
     return;
   }
   $("#devTitle").textContent = st?.rec ? `Grabando · ${fmtTs(st.secs)}` : syncing ? "Pasando al móvil…" : "StickS3 conectado";
+  const diag = st ? [`paquete ${st.mtu - 3} B`, rec.rate ? `${(rec.rate / 1024).toFixed(1)} KB/s` : "",
+    ["fallo", "watchdog", "bateria"].includes(st.reset) ? `último reinicio: ${st.reset}` : ""].filter(Boolean).join(" · ") : "";
   $("#devSub").textContent = !st ? "Leyendo estado…"
     : `Batería ${st.bat}%${st.chg ? " (cargando)" : ""} · ${st.pendingSecs ? fmtDur(st.pendingSecs) + " por pasar · " : ""}${fmtDur(st.freeSecs)} libres`;
+  $("#devDiag").textContent = diag;
   $("#remoteRec").textContent = st?.rec ? "■ Parar grabación" : "● Grabar";
   $("#remoteRec").classList.toggle("on", !!st?.rec);
 }

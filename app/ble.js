@@ -3,15 +3,21 @@ const SVC = "9a1f0001-6c3b-4f43-9b6e-6a8f4c1d2e01";
 const CMD = "9a1f0002-6c3b-4f43-9b6e-6a8f4c1d2e01";
 const RESP = "9a1f0003-6c3b-4f43-9b6e-6a8f4c1d2e01";
 const DATA = "9a1f0004-6c3b-4f43-9b6e-6a8f4c1d2e01";
+const BLOCK = 16 * 1024;     // se pide por bloques: un fallo solo repite el bloque
+const STALL_MS = 5000;       // sin datos durante este tiempo -> se vuelve a pedir
 
 export class Recorder extends EventTarget {
   device = null;
   cmd = null;
   status = null;
+  rate = 0;                  // bytes/s de la última transferencia
   #text = "";
   #waiters = [];
   #download = null;
   #writing = Promise.resolve();
+  #manualDisconnect = false;
+  #onRespBound = e => this.#onResp(e.target.value);
+  #onDataBound = e => this.#onData(e.target.value);
 
   get connected() { return !!this.device?.gatt.connected; }
 
@@ -19,26 +25,47 @@ export class Recorder extends EventTarget {
     if (!navigator.bluetooth) throw new Error("Este navegador no tiene Bluetooth web. Usa Chrome en Android.");
     if (!this.device) {
       this.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
-      this.device.addEventListener("gattserverdisconnected", () => {
-        this.status = null;
-        this.#finish(new Error("Se perdió la conexión"));
-        this.dispatchEvent(new Event("disconnected"));
-      });
+      this.device.addEventListener("gattserverdisconnected", () => this.#onDisconnected());
     }
+    this.#manualDisconnect = false;
     const server = await this.device.gatt.connect();
     const svc = await server.getPrimaryService(SVC);
     this.cmd = await svc.getCharacteristic(CMD);
     const resp = await svc.getCharacteristic(RESP);
     const data = await svc.getCharacteristic(DATA);
-    resp.addEventListener("characteristicvaluechanged", e => this.#onResp(e.target.value));
-    data.addEventListener("characteristicvaluechanged", e => this.#onData(e.target.value));
+    // Chrome devuelve los mismos objetos al reconectar: quitar antes de añadir para no
+    // procesar cada paquete dos veces
+    resp.removeEventListener("characteristicvaluechanged", this.#onRespBound);
+    data.removeEventListener("characteristicvaluechanged", this.#onDataBound);
+    resp.addEventListener("characteristicvaluechanged", this.#onRespBound);
+    data.addEventListener("characteristicvaluechanged", this.#onDataBound);
     await resp.startNotifications();
     await data.startNotifications();
+    this.#text = "";
     this.dispatchEvent(new Event("connected"));
     await this.send(`time ${Math.floor(Date.now() / 1000)}`);
   }
 
-  disconnect() { this.device?.gatt.disconnect(); }
+  disconnect() {
+    this.#manualDisconnect = true;
+    this.device?.gatt.disconnect();
+  }
+
+  // Android corta a veces la conexión: reconectar solo, con esperas crecientes
+  async #onDisconnected() {
+    this.status = null;
+    this.#finish(new Error("Se perdió la conexión"));
+    this.dispatchEvent(new Event("disconnected"));
+    if (this.#manualDisconnect) return;
+    for (const wait of [1000, 2000, 4000, 8000, 15000]) {
+      await new Promise(r => setTimeout(r, wait));
+      if (this.connected || this.#manualDisconnect) return;
+      try {
+        await this.connect();
+        return;
+      } catch { /* siguiente intento */ }
+    }
+  }
 
   // Las escrituras GATT no pueden solaparse: se encadenan
   send(text) {
@@ -58,7 +85,7 @@ export class Recorder extends EventTarget {
         this.status = msg;
         this.dispatchEvent(new CustomEvent("status", { detail: msg }));
       }
-      if (msg.t === "done" && this.#download?.id === msg.id) this.#checkDone();
+      if (msg.t === "done" && this.#download?.id === msg.id) this.#blockDone();
       this.#waiters = this.#waiters.filter(w => (w.type === msg.t && (!w.id || w.id === msg.id) ? (w.resolve(msg), false) : true));
     }
   }
@@ -85,49 +112,48 @@ export class Recorder extends EventTarget {
 
   record(on) { return this.send(`rec ${on ? 1 : 0}`); }
 
-  // Descarga un fichero; si se pierde algún paquete se pide de nuevo desde el hueco
   download(id, size, onProgress) {
     return new Promise((resolve, reject) => {
-      const d = { id, size, buf: new Uint8Array(size), got: 0, resolve, reject, onProgress, last: Date.now(), retries: 0 };
+      const d = { id, size, buf: new Uint8Array(size), got: 0, end: 0, resolve, reject, onProgress,
+        last: Date.now(), start: Date.now(), retries: 0 };
       d.timer = setInterval(() => {
-        if (Date.now() - d.last > 4000) {
-          if (++d.retries > 8) return this.#finish(new Error("La transferencia se ha atascado"));
-          d.last = Date.now();
-          this.#request(d.got);
-        }
+        if (Date.now() - d.last < STALL_MS) return;
+        if (++d.retries > 6) return this.#finish(new Error("La transferencia se ha atascado"));
+        d.last = Date.now();
+        this.#request(true);  // atascado: cortar lo que haya en curso y pedir desde lo recibido
       }, 1000);
       this.#download = d;
-      this.#request(0);
+      this.#request(false);
     });
   }
 
-  #request(offset) {
+  #request(restart) {
     const d = this.#download;
     if (!d) return;
-    d.requested = offset;
-    this.send("stop").then(() => this.send(`get ${d.id} ${offset}`));
+    d.end = Math.min(d.size, d.got + BLOCK);
+    const get = () => this.send(`get ${d.id} ${d.got} ${d.end - d.got}`);
+    restart ? this.send("stop").then(get) : get();
   }
 
   #onData(dv) {
     const d = this.#download;
     if (!d) return;
     const offset = dv.getUint32(0, true);
+    if (offset !== d.got) return;  // repetido o fuera de orden: se recupera al cerrar el bloque
     const bytes = new Uint8Array(dv.buffer, dv.byteOffset + 4, dv.byteLength - 4);
-    if (offset !== d.got) {
-      // Hueco: pedir desde lo último recibido (una sola vez por posición)
-      if (offset > d.got && d.requested !== d.got) this.#request(d.got);
-      return;
-    }
-    d.buf.set(bytes.subarray(0, d.size - d.got), d.got);
-    d.got = Math.min(d.size, d.got + bytes.length);
+    const n = Math.min(bytes.length, d.size - d.got);
+    d.buf.set(bytes.subarray(0, n), d.got);
+    d.got += n;
     d.last = Date.now();
     d.onProgress?.(d.got / d.size);
     if (d.got >= d.size) this.#finish();
   }
 
-  #checkDone() {
+  // Fin de un bloque: siguiente, o repetir desde lo que falte
+  #blockDone() {
     const d = this.#download;
-    if (d && d.got < d.size) this.#request(d.got);
+    if (!d || d.got >= d.size) return;
+    this.#request(false);
   }
 
   #finish(err) {
@@ -135,6 +161,8 @@ export class Recorder extends EventTarget {
     if (!d) return;
     clearInterval(d.timer);
     this.#download = null;
+    const secs = (Date.now() - d.start) / 1000;
+    if (!err && secs > 0.2) this.rate = d.size / secs;
     err ? d.reject(err) : d.resolve(d.buf);
   }
 }
