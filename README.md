@@ -7,7 +7,7 @@ el móvil recoge las grabaciones por Bluetooth, las transcribe y las resume.
 StickS3 ── graba a su flash en Opus 14 kbps (~60 min), en partes de 30 s
    │ Bluetooth LE
    ▼
-App web en el móvil (Chrome Android, instalable)
+App web en el móvil (Chrome Android, instalable) — https://grabadora.alejandrogl.es
    ├─ recoge cada parte en directo y la borra del StickS3
    ├─ guarda audio (Ogg Opus), transcripción y resumen en el móvil
    ├─ copia todo en el servidor del homelab (server/, LXC en Proxmox)
@@ -28,8 +28,8 @@ App web en el móvil (Chrome Android, instalable)
 
 1. **Firmware:** `./flash.sh` y conecta el StickS3 por USB (si no aparece,
    mantén el botón lateral pulsado al enchufarlo para entrar en modo descarga).
-2. **App:** tiene que servirse por HTTPS (Web Bluetooth lo exige), p. ej. GitHub
-   Pages. Para probar sin publicar: `cd app && python3 -m http.server 8080`,
+2. **App:** la sirve el propio servidor en https://grabadora.alejandrogl.es (HTTPS, que
+   Web Bluetooth exige). Para probar sin publicar: `cd app && python3 -m http.server 8080`,
    `adb reverse tcp:8080 tcp:8080` y abre `http://localhost:8080` en Chrome del móvil.
 3. En la app, **Ajustes ⚙**: pega una clave de Groq (console.groq.com, gratis).
    Con eso ya transcribe y resume. Para Claude, elige "Claude" y pega una clave de API.
@@ -64,12 +64,12 @@ y los minutos libres. Desde la app también se puede empezar/parar a distancia.
 | Servidor | pytest de la API (login, límites, permisos por usuario, CORS) |
 | App | sintaxis y pruebas de los formatos de audio (Opus/Ogg, ADPCM contra el codificador del firmware) |
 | Firmware | compila con PlatformIO y deja los `.bin` como artefacto |
-| Publicar app | en `main`, si pasan las pruebas, publica `app/` en GitHub Pages |
+| Redirección en Pages | en `main`, deja `alejandrogl.es/grabadora` redirigiendo a la dirección nueva |
 | Release del firmware | con una etiqueta `v*`, crea una release con los binarios |
 
-El servidor se despliega solo: en el LXC, `grabadora-deploy.timer` ejecuta cada 2 min
-`deploy/autodeploy.sh`, que actualiza a `main` cuando el job *Servidor* de ese commit está
-en verde, reinicia, comprueba `/api/health` y vuelve atrás si falla
+App y servidor se despliegan solos: en el LXC, `grabadora-deploy.timer` ejecuta cada 2 min
+`deploy/autodeploy.sh`, que actualiza a `main` cuando los jobs *Servidor* y *App* de ese commit
+están en verde, reinicia, comprueba `/api/health` y vuelve atrás si falla
 (`journalctl -u grabadora-deploy` para ver el historial). No hace falta abrir puertos ni
 runners en el homelab.
 
