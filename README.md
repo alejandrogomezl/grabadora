@@ -47,6 +47,34 @@ La pantalla muestra el tiempo grabando y el nivel del micro, si el móvil está
 conectado, el progreso al enviar, cuántas grabaciones faltan por pasar al móvil
 y los minutos libres. Desde la app también se puede empezar/parar a distancia.
 
+## Servidor y cuentas
+
+- Publicado en `https://grabadora.alejandrogl.es` (LXC 114 en Proxmox, `192.168.1.20:8080`,
+  detrás de dynproxy). Datos en `/var/lib/grabadora/data`.
+- En la app: Ajustes → Cuenta en el servidor → correo y contraseña. La sesión dura 180 días.
+- Usuarios (en el LXC):
+  `runuser -u grabadora -- env DATA_DIR=/var/lib/grabadora/data /opt/grabadora/venv/bin/python /opt/grabadora/server/server.py add-user|passwd correo`
+
+## CI/CD
+
+`.github/workflows/ci-cd.yml` en cada push y pull request:
+
+| Job | Qué hace |
+|---|---|
+| Servidor | pytest de la API (login, límites, permisos por usuario, CORS) |
+| App | sintaxis y pruebas de los formatos de audio (Opus/Ogg, ADPCM contra el codificador del firmware) |
+| Firmware | compila con PlatformIO y deja los `.bin` como artefacto |
+| Publicar app | en `main`, si pasan las pruebas, publica `app/` en GitHub Pages |
+| Release del firmware | con una etiqueta `v*`, crea una release con los binarios |
+
+El servidor se despliega solo: en el LXC, `grabadora-deploy.timer` ejecuta cada 2 min
+`deploy/autodeploy.sh`, que actualiza a `main` cuando el job *Servidor* de ese commit está
+en verde, reinicia, comprueba `/api/health` y vuelve atrás si falla
+(`journalctl -u grabadora-deploy` para ver el historial). No hace falta abrir puertos ni
+runners en el homelab.
+
+El firmware se flashea por USB (`./flash.sh` o los binarios de la release).
+
 ## Límites conocidos del MVP
 
 - Sin móvil cerca caben ~60 min en el StickS3; con el móvil conectado no hay límite.
