@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#151515">
+<title>Grabadora</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <button class="back" id="back" hidden aria-label="Volver">‹</button>
+  <h1 id="heading">Grabadora</h1>
+  <button class="icon" id="openSettings" aria-label="Ajustes">⚙</button>
+</header>
+
+<main>
+  <!-- Lista -->
+  <section id="viewList">
+    <div class="device" id="device">
+      <div class="device-row">
+        <span class="dot" id="devDot"></span>
+        <div class="device-text">
+          <strong id="devTitle">StickS3 desconectado</strong>
+          <span id="devSub">Pulsa conectar con la grabadora encendida cerca</span>
+        </div>
+        <button class="primary" id="connect">Conectar</button>
+      </div>
+      <div class="progress" id="syncBar" hidden><div id="syncFill"></div></div>
+      <button class="rec" id="remoteRec" hidden>● Grabar</button>
+    </div>
+    <div id="list"></div>
+  </section>
+
+  <!-- Detalle -->
+  <section id="viewDetail" hidden>
+    <h2 contenteditable id="dTitle"></h2>
+    <p class="meta" id="dMeta"></p>
+    <audio controls preload="metadata" id="audio"></audio>
+    <div class="status" id="dStatus" hidden></div>
+    <nav class="tabs" id="tabs">
+      <button data-tab="summary" class="on">Resumen</button>
+      <button data-tab="transcript">Transcripción</button>
+      <button data-tab="ask">Preguntar</button>
+    </nav>
+    <div id="dBody"></div>
+    <div class="actions">
+      <button id="share">Compartir</button>
+      <button id="process">Procesar</button>
+      <button id="resummarize">Volver a resumir</button>
+      <button id="download">Descargar audio</button>
+      <button id="delete" class="danger">Eliminar</button>
+    </div>
+  </section>
+
+  <!-- Ajustes -->
+  <section id="viewSettings" hidden>
+    <form id="settingsForm">
+      <h3>Transcripción (voz a texto)</h3>
+      <p class="hint">API compatible con OpenAI <code>/audio/transcriptions</code>. Groq es gratis: crea una clave en console.groq.com.</p>
+      <label>URL base<input name="sttBase" placeholder="https://api.groq.com/openai/v1"></label>
+      <label>Clave API<input name="sttKey" type="password" autocomplete="off"></label>
+      <label>Modelo<input name="sttModel" placeholder="whisper-large-v3-turbo"></label>
+      <label>Idioma<input name="language" placeholder="es (vacío = automático)"></label>
+
+      <h3>Resumen (IA)</h3>
+      <label>Proveedor
+        <select name="llmProvider">
+          <option value="openai">Compatible con OpenAI (Groq, OpenRouter, servidor propio…)</option>
+          <option value="anthropic">Claude (API de Anthropic)</option>
+        </select>
+      </label>
+      <div data-provider="openai">
+        <label>Atajo
+          <select id="preset">
+            <option value="">—</option>
+            <option value="https://api.groq.com/openai/v1">Groq (misma clave que la transcripción)</option>
+            <option value="https://openrouter.ai/api/v1">OpenRouter</option>
+          </select>
+        </label>
+        <label>URL base<input name="llmBase" placeholder="https://api.groq.com/openai/v1"></label>
+        <label>Clave API<input name="llmKey" type="password" autocomplete="off" placeholder="vacío = la de transcripción"></label>
+        <label>Modelo<input name="llmModel" list="models" placeholder="openai/gpt-oss-120b"></label>
+        <datalist id="models"></datalist>
+        <button type="button" id="loadModels">Cargar modelos disponibles</button>
+      </div>
+      <div data-provider="anthropic" hidden>
+        <label>Clave API de Anthropic<input name="anthropicKey" type="password" autocomplete="off"></label>
+        <label>Modelo<input name="anthropicModel" placeholder="claude-opus-5-5"></label>
+      </div>
+
+      <h3>Sincronización</h3>
+      <label class="check"><input type="checkbox" name="autoProcess"> Transcribir y resumir al sincronizar</label>
+      <label class="check"><input type="checkbox" name="deleteAfterSync"> Borrar del StickS3 tras pasarlo al móvil</label>
+
+      <p class="hint">Las claves se guardan solo en este móvil y se envían directamente a cada proveedor.</p>
+      <button class="primary" type="submit">Guardar</button>
+      <p class="hint" id="storageInfo"></p>
+    </form>
+  </section>
+</main>
+
+<div class="toast" id="toast" hidden></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
