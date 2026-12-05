@@ -7,7 +7,7 @@
 # Sin IP usa DHCP; para publicarlo con dynproxy conviene fija, p. ej. "192.168.1.20/24,gw=192.168.1.1".
 #
 # Crea también el usuario de la app: ADMIN_EMAIL=... ADMIN_PASSWORD=... bash proxmox-lxc.sh ...
-# (si no se pasan, se pide el correo y la contraseña).
+# (si no se pasan, se pide el correo y la contraseña). Para la IA del servidor: AI_API_KEY=gsk_...
 set -euo pipefail
 
 CTID="${1:-$(pvesh get /cluster/nextid)}"
@@ -51,6 +51,7 @@ python3 -m venv /opt/grabadora/venv
 useradd --system --home /var/lib/grabadora --create-home grabadora
 cat > /etc/grabadora.env <<ENV
 ALLOWED_ORIGINS=https://alejandrogl.es
+AI_API_KEY=${AI_API_KEY:-}
 DATA_DIR=/var/lib/grabadora/data
 ENV
 chmod 640 /etc/grabadora.env

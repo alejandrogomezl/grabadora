@@ -53,7 +53,7 @@ const DEFAULTS = {
   llmProvider: "openai", llmBase: "https://api.groq.com/openai/v1", llmKey: "", llmModel: "openai/gpt-oss-120b",
   anthropicKey: "", anthropicModel: "claude-opus-5-5",
   serverUrl: location.hostname === "localhost" ? "https://grabadora.alejandrogl.es" : location.origin, serverToken: "", serverEmail: "",
-  autoProcess: true,
+  aiSource: "server", autoProcess: true,
 };
 function loadSettings() {
   try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem("settings") || "{}") }; }
@@ -217,7 +217,7 @@ async function process(id, { onlySummary = false } = {}) {
     let transcript = r.transcript;
     if (!transcript || !onlySummary) {
       await patch(id, { status: "transcribiendo", error: null });
-      transcript = await transcribe(audioSegments(r), settings, s => patch(id, { status: s }));
+      transcript = await transcribe(audioSegments(r), aiSettings(), s => patch(id, { status: s }));
       r = await patch(id, { transcript });
     }
     if (!transcript.segments.length) {
@@ -225,7 +225,7 @@ async function process(id, { onlySummary = false } = {}) {
       return;
     }
     await patch(id, { status: "resumiendo", error: null });
-    const summary = await summarize(transcript, r, settings);
+    const summary = await summarize(transcript, r, aiSettings());
     const fresh = await db.get(id);
     await patch(id, { summary, status: "listo", title: fresh.titleEdited ? fresh.title : summary.title });
   } catch (e) {
@@ -238,6 +238,15 @@ async function process(id, { onlySummary = false } = {}) {
 // ------------------------------------------------------------------ servidor (homelab)
 
 const serverOn = () => settings.serverUrl && settings.serverToken;
+
+// Ajustes de IA efectivos: con "server" todo pasa por /api/ai del servidor, con la sesión
+function aiSettings() {
+  if (settings.aiSource !== "server") return settings;
+  if (!serverOn()) throw new Error("Inicia sesión en el servidor (Ajustes) para usar su IA");
+  const base = settings.serverUrl.replace(/\/$/, "") + "/api/ai";
+  return { ...settings, sttBase: base, sttKey: settings.serverToken, sttModel: "whisper-large-v3-turbo",
+    llmProvider: "openai", llmBase: base, llmKey: settings.serverToken, llmModel: "openai/gpt-oss-120b" };
+}
 async function api(path, opts = {}) {
   const r = await fetch(settings.serverUrl.replace(/\/$/, "") + "/api" + path, {
     ...opts, headers: { Authorization: `Bearer ${settings.serverToken}`, ...(opts.headers || {}) },
@@ -395,7 +404,7 @@ function renderDetail() {
     const q = $("#q").value.trim();
     if (!q) return;
     $("#answer").innerHTML = `<div class="answer"><p>Pensando…</p></div>`;
-    try { $("#answer").innerHTML = `<div class="answer">${marked.parse(await ask(current.transcript, q, settings))}</div>`; }
+    try { $("#answer").innerHTML = `<div class="answer">${marked.parse(await ask(current.transcript, q, aiSettings()))}</div>`; }
     catch (err) { $("#answer").innerHTML = `<div class="answer"><p>${esc(err.message)}</p></div>`; }
   };
 }
@@ -456,15 +465,22 @@ function renderSettings() {
     else el.value = v;
   }
   toggleProvider();
+  toggleAiSource();
   renderAccount();
   navigator.storage?.estimate?.().then(e => {
     $("#storageInfo").textContent = `Espacio usado en el móvil: ${(e.usage / 1048576).toFixed(1)} MB`;
   });
 }
+function toggleAiSource() {
+  const own = form.elements.aiSource.value === "own";
+  $("#ownAi").hidden = !own;
+  $("#serverAiHint").hidden = own;
+}
 function toggleProvider() {
   document.querySelectorAll("[data-provider]").forEach(el => (el.hidden = el.dataset.provider !== form.elements.llmProvider.value));
 }
 form.elements.llmProvider.onchange = toggleProvider;
+form.elements.aiSource.onchange = toggleAiSource;
 $("#preset").onchange = e => { if (e.target.value) form.elements.llmBase.value = e.target.value; };
 $("#loadModels").onclick = async () => {
   try {
@@ -533,7 +549,8 @@ navigator.storage?.persist?.();
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
 renderDevice();
 route();
-if (!settings.sttKey) setTimeout(() => toast("Configura la clave de transcripción en Ajustes ⚙", 5000), 800);
+if (settings.aiSource === "server" ? !serverOn() : !settings.sttKey)
+  setTimeout(() => toast(settings.aiSource === "server" ? "Inicia sesión en Ajustes ⚙ para transcribir y resumir" : "Configura la clave de transcripción en Ajustes ⚙", 5000), 800);
 
 // Reanudar procesados que quedaron a medias y sincronizar con el servidor
 db.all().then(all => {

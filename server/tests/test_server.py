@@ -103,3 +103,27 @@ def test_sirve_la_app(server):
     assert client.get("/tests/codecs.test.mjs").status_code == 404
     assert client.get("/api/health").json() == {"ok": True}
     assert client.get("/api/recordings").status_code == 401
+
+
+def test_proxy_ia(server, monkeypatch):
+    mod, client = server
+    h = login(client)
+    assert client.post("/api/ai/chat/completions", json={}).status_code == 401
+    assert client.post("/api/ai/chat/completions", headers=h, json={}).status_code == 503
+    assert client.get("/api/config").json() == {"ai": False}
+
+    monkeypatch.setattr(mod, "AI_API_KEY", "clave-secreta")
+    seen = {}
+
+    async def fake_request(self, method, url, content=None, headers=None):
+        seen.update(method=method, url=url, headers=headers, content=content)
+        return mod.httpx.Response(200, json={"ok": "groq"})
+
+    monkeypatch.setattr(mod.httpx.AsyncClient, "request", fake_request)
+    r = client.post("/api/ai/chat/completions", headers=h, json={"model": "m"})
+    assert r.json() == {"ok": "groq"}
+    assert seen["url"].endswith("/chat/completions")
+    assert seen["headers"]["Authorization"] == "Bearer clave-secreta"   # nunca la del usuario
+    assert b'"model"' in seen["content"]
+    assert client.post("/api/ai/otra/cosa", headers=h).status_code == 404
+    assert client.get("/api/config").json() == {"ai": True}

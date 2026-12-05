@@ -6,6 +6,8 @@ resumen, título) de cada grabación, y puede recuperarlos desde otro dispositiv
 Almacenamiento:  $DATA_DIR/users.json, $DATA_DIR/sessions.json y
                  $DATA_DIR/u/<usuario>/<grabación>/{meta.json,audio.ogg}
 App web:         la PWA de app/ se sirve en / (misma dirección que la API)
+IA:              /api/ai/* reenvía a una API compatible con OpenAI (Groq por defecto) con la
+                 clave del servidor (AI_API_KEY), para que los móviles no necesiten claves.
 Autenticación:   POST /api/login con correo y contraseña -> token de sesión;
                  después  Authorization: Bearer <token>
 
@@ -29,13 +31,18 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+import httpx
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 DATA = Path(os.environ.get("DATA_DIR", "data"))
 APP_DIR = Path(os.environ.get("APP_DIR", Path(__file__).resolve().parent.parent / "app"))
 ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "https://alejandrogl.es").split(",") if o.strip()]
+AI_BASE_URL = os.environ.get("AI_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
+AI_API_KEY = os.environ.get("AI_API_KEY", "")
+AI_PATHS = {"audio/transcriptions", "chat/completions", "models"}
+MAX_AI_BYTES = 25 * 1024 * 1024
 SESSION_DAYS = 180
 MAX_AUDIO_BYTES = 200 * 1024 * 1024
 LOGIN_ATTEMPTS_PER_MIN = 5
@@ -264,6 +271,30 @@ def delete_recording(rec_id: str, user: dict = Depends(current_user)):
     if d.exists():
         shutil.rmtree(d)
     return {"ok": True}
+
+
+# --------------------------------------------------------------------- IA (proxy)
+
+@app.get("/api/config")
+def config():
+    return {"ai": bool(AI_API_KEY)}
+
+
+@app.api_route("/api/ai/{path:path}", methods=["GET", "POST"])
+async def ai_proxy(path: str, request: Request, user: dict = Depends(current_user)):
+    if path not in AI_PATHS:
+        raise HTTPException(404)
+    if not AI_API_KEY:
+        raise HTTPException(503, "La IA del servidor no está configurada (AI_API_KEY)")
+    if int(request.headers.get("content-length") or 0) > MAX_AI_BYTES:
+        raise HTTPException(413, "Audio demasiado grande para transcribir de una vez")
+    body = await request.body()
+    headers = {"Authorization": f"Bearer {AI_API_KEY}"}
+    if request.headers.get("content-type"):
+        headers["Content-Type"] = request.headers["content-type"]
+    async with httpx.AsyncClient(timeout=300) as client:
+        r = await client.request(request.method, f"{AI_BASE_URL}/{path}", content=body, headers=headers)
+    return Response(r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
 
 
 # --------------------------------------------------------------------- app web (al final: no tapa /api)

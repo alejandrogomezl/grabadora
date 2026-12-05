@@ -59,39 +59,6 @@
   <!-- Ajustes -->
   <section id="viewSettings" hidden>
     <form id="settingsForm">
-      <h3>Transcripción (voz a texto)</h3>
-      <p class="hint">API compatible con OpenAI <code>/audio/transcriptions</code>. Groq es gratis: crea una clave en console.groq.com.</p>
-      <label>URL base<input name="sttBase" placeholder="https://api.groq.com/openai/v1"></label>
-      <label>Clave API<input name="sttKey" type="password" autocomplete="off"></label>
-      <label>Modelo<input name="sttModel" placeholder="whisper-large-v3-turbo"></label>
-      <label>Idioma<input name="language" placeholder="es (vacío = automático)"></label>
-
-      <h3>Resumen (IA)</h3>
-      <label>Proveedor
-        <select name="llmProvider">
-          <option value="openai">Compatible con OpenAI (Groq, OpenRouter, servidor propio…)</option>
-          <option value="anthropic">Claude (API de Anthropic)</option>
-        </select>
-      </label>
-      <div data-provider="openai">
-        <label>Atajo
-          <select id="preset">
-            <option value="">—</option>
-            <option value="https://api.groq.com/openai/v1">Groq (misma clave que la transcripción)</option>
-            <option value="https://openrouter.ai/api/v1">OpenRouter</option>
-          </select>
-        </label>
-        <label>URL base<input name="llmBase" placeholder="https://api.groq.com/openai/v1"></label>
-        <label>Clave API<input name="llmKey" type="password" autocomplete="off" placeholder="vacío = la de transcripción"></label>
-        <label>Modelo<input name="llmModel" list="models" placeholder="openai/gpt-oss-120b"></label>
-        <datalist id="models"></datalist>
-        <button type="button" id="loadModels">Cargar modelos disponibles</button>
-      </div>
-      <div data-provider="anthropic" hidden>
-        <label>Clave API de Anthropic<input name="anthropicKey" type="password" autocomplete="off"></label>
-        <label>Modelo<input name="anthropicModel" placeholder="claude-opus-5-5"></label>
-      </div>
-
       <h3>Cuenta en el servidor</h3>
       <p class="hint">Guarda audio, transcripción y resumen en tu servidor y los recupera en otros dispositivos.</p>
       <label>URL del servidor<input name="serverUrl" type="url" placeholder="https://grabadora.alejandrogl.es"></label>
@@ -105,11 +72,54 @@
         <button type="button" id="logoutBtn">Cerrar sesión</button>
       </div>
 
+      <h3>Inteligencia artificial</h3>
+      <label>Usar
+        <select name="aiSource">
+          <option value="server">La IA de mi servidor (recomendado: sin claves en el móvil)</option>
+          <option value="own">Mis propias claves</option>
+        </select>
+      </label>
+      <p class="hint" id="serverAiHint">Transcribe con Whisper y resume con gpt-oss-120b a través de tu servidor. Necesita la sesión iniciada.</p>
+      <label id="languageRow">Idioma<input name="language" placeholder="es (vacío = automático)"></label>
+      <div id="ownAi">
+        <h4>Transcripción (voz a texto)</h4>
+        <p class="hint">API compatible con OpenAI <code>/audio/transcriptions</code>. Groq es gratis: crea una clave en console.groq.com.</p>
+        <label>URL base<input name="sttBase" placeholder="https://api.groq.com/openai/v1"></label>
+        <label>Clave API<input name="sttKey" type="password" autocomplete="off"></label>
+        <label>Modelo<input name="sttModel" placeholder="whisper-large-v3-turbo"></label>
+
+        <h4>Resumen y preguntas</h4>
+        <label>Proveedor
+          <select name="llmProvider">
+            <option value="openai">Compatible con OpenAI (Groq, OpenRouter, servidor propio…)</option>
+            <option value="anthropic">Claude (API de Anthropic)</option>
+          </select>
+        </label>
+        <div data-provider="openai">
+          <label>Atajo
+            <select id="preset">
+              <option value="">—</option>
+              <option value="https://api.groq.com/openai/v1">Groq (misma clave que la transcripción)</option>
+              <option value="https://openrouter.ai/api/v1">OpenRouter</option>
+            </select>
+          </label>
+          <label>URL base<input name="llmBase" placeholder="https://api.groq.com/openai/v1"></label>
+          <label>Clave API<input name="llmKey" type="password" autocomplete="off" placeholder="vacío = la de transcripción"></label>
+          <label>Modelo<input name="llmModel" list="models" placeholder="openai/gpt-oss-120b"></label>
+          <datalist id="models"></datalist>
+          <button type="button" id="loadModels">Cargar modelos disponibles</button>
+        </div>
+        <div data-provider="anthropic" hidden>
+          <label>Clave API de Anthropic<input name="anthropicKey" type="password" autocomplete="off"></label>
+          <label>Modelo<input name="anthropicModel" placeholder="claude-opus-5-5"></label>
+        </div>
+      </div>
+
       <h3>Procesado</h3>
       <label class="check"><input type="checkbox" name="autoProcess"> Transcribir y resumir al terminar cada grabación</label>
       <p class="hint">El audio pasa al móvil mientras grabas (cada 30 s) y se borra del StickS3 en cuanto está a salvo.</p>
 
-      <p class="hint">Las claves se guardan solo en este móvil y se envían directamente a cada proveedor.</p>
+      <p class="hint">Las claves propias se guardan solo en este móvil y se envían directamente a cada proveedor.</p>
       <button class="primary" type="submit">Guardar</button>
       <p class="hint" id="storageInfo"></p>
     </form>

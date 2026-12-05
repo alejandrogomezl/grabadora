@@ -68,6 +68,7 @@ audio { width: 100%; margin-bottom: 8px; }
 .answer { margin-top: 14px; padding: 2px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 28px; }
 
+form h4 { margin: 18px 0 2px; font-size: 14px; color: var(--muted); }
 form h3 { margin: 24px 0 4px; font-size: 16px; }
 label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0; }
 input, select { display: block; width: 100%; margin-top: 4px; font: inherit; font-size: 15px; color: var(--text);
