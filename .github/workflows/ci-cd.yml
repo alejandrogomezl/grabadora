@@ -94,9 +94,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
+      - name: Preparar sitio (sin pruebas)
+        run: rsync -a --exclude tests/ app/ _site/
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: app
+          path: _site
       - id: deploy
         uses: actions/deploy-pages@v4
 
