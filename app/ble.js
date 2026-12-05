@@ -6,11 +6,19 @@ const DATA = "9a1f0004-6c3b-4f43-9b6e-6a8f4c1d2e01";
 const BLOCK = 16 * 1024;     // se pide por bloques: un fallo solo repite el bloque
 const STALL_MS = 5000;       // sin datos durante este tiempo -> se vuelve a pedir
 
+// Dos formas de traer los datos:
+//  - notificaciones: el StickS3 empuja paquetes seguidos (rápido; bien en Mac/PC)
+//  - lectura: la app pide cada paquete (algo más lento pero fiable). Chrome en Android pisa
+//    notificaciones que llegan seguidas, así que allí se usa siempre; en el resto se cambia
+//    sola a lectura si detecta bloques incompletos.
+
 export class Recorder extends EventTarget {
   device = null;
   cmd = null;
   status = null;
   rate = 0;                  // bytes/s de la última transferencia
+  readMode = /Android/i.test(navigator.userAgent);
+  data = null;
   #text = "";
   #waiters = [];
   #download = null;
@@ -32,7 +40,7 @@ export class Recorder extends EventTarget {
     const svc = await server.getPrimaryService(SVC);
     this.cmd = await svc.getCharacteristic(CMD);
     const resp = await svc.getCharacteristic(RESP);
-    const data = await svc.getCharacteristic(DATA);
+    const data = this.data = await svc.getCharacteristic(DATA);
     // Chrome devuelve los mismos objetos al reconectar: quitar antes de añadir para no
     // procesar cada paquete dos veces
     resp.removeEventListener("characteristicvaluechanged", this.#onRespBound);
@@ -115,15 +123,15 @@ export class Recorder extends EventTarget {
   download(id, size, onProgress) {
     return new Promise((resolve, reject) => {
       const d = { id, size, buf: new Uint8Array(size), got: 0, end: 0, resolve, reject, onProgress,
-        last: Date.now(), start: Date.now(), retries: 0 };
+        last: Date.now(), start: Date.now(), retries: 0, badBlocks: 0 };
       d.timer = setInterval(() => {
         if (Date.now() - d.last < STALL_MS) return;
-        if (++d.retries > 6) return this.#finish(new Error("La transferencia se ha atascado"));
+        if (++d.retries > 6 || this.readMode) return this.#finish(new Error("La transferencia se ha atascado"));
         d.last = Date.now();
         this.#request(true);  // atascado: cortar lo que haya en curso y pedir desde lo recibido
       }, 1000);
       this.#download = d;
-      this.#request(false);
+      this.readMode ? this.#readLoop(d) : this.#request(false);
     });
   }
 
@@ -135,9 +143,31 @@ export class Recorder extends EventTarget {
     restart ? this.send("stop").then(get) : get();
   }
 
+  async #readLoop(d) {
+    try {
+      await this.send(`seek ${d.id} ${d.got}`);
+      while (this.#download === d && d.got < d.size) {
+        const dv = await this.data.readValue();
+        const offset = dv.getUint32(0, true), n = Math.min(dv.byteLength - 4, d.size - d.got);
+        if (offset !== d.got) {  // desincronizado: volver a colocar el puntero
+          await this.send(`seek ${d.id} ${d.got}`);
+          continue;
+        }
+        if (n <= 0) throw new Error("La parte es más corta de lo esperado");
+        d.buf.set(new Uint8Array(dv.buffer, dv.byteOffset + 4, n), d.got);
+        d.got += n;
+        d.last = Date.now();
+        d.onProgress?.(d.got / d.size);
+      }
+      if (this.#download === d) this.#finish();
+    } catch (e) {
+      if (this.#download === d) this.#finish(e);
+    }
+  }
+
   #onData(dv) {
     const d = this.#download;
-    if (!d) return;
+    if (!d || this.readMode) return;  // en modo lectura los datos llegan por readValue()
     const offset = dv.getUint32(0, true);
     if (offset !== d.got) return;  // repetido o fuera de orden: se recupera al cerrar el bloque
     const bytes = new Uint8Array(dv.buffer, dv.byteOffset + 4, dv.byteLength - 4);
@@ -152,7 +182,14 @@ export class Recorder extends EventTarget {
   // Fin de un bloque: siguiente, o repetir desde lo que falte
   #blockDone() {
     const d = this.#download;
-    if (!d || d.got >= d.size) return;
+    if (!d || d.got >= d.size || this.readMode) return;
+    // Bloque incompleto: este navegador pierde notificaciones -> pasar a modo lectura
+    if (d.got < d.end && ++d.badBlocks >= 2) {
+      this.readMode = true;
+      this.send("stop");
+      this.#readLoop(d);
+      return;
+    }
     this.#request(false);
   }
 

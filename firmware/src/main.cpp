@@ -19,6 +19,9 @@
 //   CMD  (write)  texto:  list | get <parte> <offset> [bytes] | del <parte> | time <epoch> | rec 1|0 | stop
 //   RESP (notify) líneas JSON terminadas en '\n' (pueden llegar troceadas)
 //   DATA (notify) [offset u32 LE][bytes del fichero]
+//   DATA (read)   tras "seek <parte> <offset>", cada lectura devuelve el siguiente trozo con
+//                 el mismo formato (solo cabecera = fin). Chrome en Android pierde y pisa
+//                 notificaciones seguidas; las lecturas son petición/respuesta y no fallan.
 
 #include <M5Unified.h>
 #include <NimBLEDevice.h>
@@ -203,16 +206,52 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   }
 };
 
+// Lectura por petición (modo fiable para Android)
+static String readId;
+static uint32_t readOffset = 0;
+
+class DataCallbacks : public NimBLECharacteristicCallbacks {
+  void onRead(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+    static uint8_t pkt[520];
+    memcpy(pkt, &readOffset, 4);
+    size_t n = 0;
+    if (readId.length()) {
+      // Respuesta en un solo paquete (≤ MTU-1) y nunca más de 512 bytes (máximo de un atributo)
+      size_t payload = std::min<size_t>(std::max<int>(20, bleMtu - 1), 512) - 4;
+      xSemaphoreTake(fsMutex, portMAX_DELAY);
+      File f = LittleFS.open(String(REC_DIR) + "/" + readId + ".opu", "r");
+      if (f && f.seek(readOffset)) n = f.read(pkt + 4, payload);
+      if (f) f.close();
+      xSemaphoreGive(fsMutex);
+    }
+    c->setValue(pkt, n + 4);
+    readOffset += n;
+    if (n) {
+      xferBytesSession += n;
+      lastXferMs = millis();
+    }
+  }
+};
+
 class CmdCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
     std::string v = c->getValue();
     if (v.rfind("stop", 0) == 0) abortTransfer = true;
+    if (v.rfind("seek ", 0) == 0) {  // se atiende aquí mismo: la siguiente lectura ya lo usa
+      char id[24] = "";
+      unsigned long off = 0;
+      sscanf(v.c_str() + 5, "%23s %lu", id, &off);
+      readId = id;
+      readOffset = off;
+      return;
+    }
     char* copy = strdup(v.c_str());
     if (xQueueSend(cmdQueue, &copy, 0) != pdTRUE) free(copy);
   }
 };
 
-static volatile int pendingRecCmd = -1;  // rec 1/0 desde el móvil, se ejecuta en loop()
+static volatile int pendingRecCmd = -1;
+static M5Canvas* uiCanvas = nullptr;  // para la orden de depuración "shot"  // rec 1/0 desde el móvil, se ejecuta en loop()
 
 // Envía [offset, offset+len) de una parte. Nunca se salta un paquete: si la cola BLE está
 // llena espera hasta que haya hueco (o se corte la conexión / llegue "stop").
@@ -298,6 +337,17 @@ static void handleCommand(String cmd) {
     pendingRecCmd = 0;
   } else if (cmd == "led 1" || cmd == "led 0") {  // depuración por USB
     setLed(cmd == "led 1");
+  } else if (cmd == "shot" && uiCanvas) {  // depuración: captura de pantalla, una fila por línea en hex
+    int w = uiCanvas->width(), h = uiCanvas->height();
+    Serial.printf("SHOT %d %d\n", w, h);
+    static char line[16 + 240 * 4];
+    for (int y = 0; y < h; y++) {
+      int o = snprintf(line, sizeof(line), "R%03d ", y);
+      for (int x = 0; x < w; x++) o += snprintf(line + o, sizeof(line) - o, "%04X", uiCanvas->readPixel(x, y));
+      Serial.println(line);
+      Serial.flush();
+    }
+    Serial.println("END");
   } else if (cmd.startsWith("mtucap ")) {
     mtuCap = cmd.substring(7).toInt();
   } else if (cmd == "drop") {  // depuración: simula que el móvil pierde la conexión
@@ -335,7 +385,8 @@ static void setupBle() {
   NimBLECharacteristic* cmd = svc->createCharacteristic(CMD_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   cmd->setCallbacks(new CmdCallbacks());
   respChr = svc->createCharacteristic(RESP_UUID, NIMBLE_PROPERTY::NOTIFY);
-  dataChr = svc->createCharacteristic(DATA_UUID, NIMBLE_PROPERTY::NOTIFY);
+  dataChr = svc->createCharacteristic(DATA_UUID, NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ);
+  dataChr->setCallbacks(new DataCallbacks());
   svc->start();
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   adv->setName(DEVICE_NAME);
@@ -483,6 +534,12 @@ static String fmtDuration(uint32_t secs) {
   return String(secs / 60) + " min";
 }
 
+static uint32_t mixColor(uint32_t a, uint32_t b, float t) {
+  t = std::max(0.0f, std::min(1.0f, t));
+  auto ch = [&](int sh) { return (uint32_t)(((a >> sh) & 0xFF) * (1 - t) + ((b >> sh) & 0xFF) * t) << sh; };
+  return ch(16) | ch(8) | ch(0);
+}
+
 static void drawBattery(M5Canvas& c, int x, int y, int level, bool charging) {
   uint32_t col = charging ? C_GREEN : level <= 15 ? C_RED : C_TEXT;
   c.drawRoundRect(x, y, 24, 12, 3, C_MUTED);
@@ -523,6 +580,7 @@ static void drawUi() {
   auto& d = M5.Display;
   static M5Canvas c(&d);
   if (!c.getBuffer()) c.createSprite(d.width(), d.height());
+  uiCanvas = &c;
   const int W = d.width(), H = d.height();
   c.fillScreen(C_BG);
 
@@ -557,26 +615,35 @@ static void drawUi() {
     if (s >= 3600) snprintf(t, sizeof(t), "%lu:%02lu:%02lu", s / 3600UL, (s / 60) % 60UL, s % 60UL);
     else snprintf(t, sizeof(t), "%02lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
 
-    // Píldora REC
-    bool blink = (millis() / 600) % 2;
-    c.fillRoundRect(W / 2 - 28, 24, 56, 18, 9, C_RED);
-    c.fillCircle(W / 2 - 16, 33, 4, blink ? C_TEXT : C_RED);
+    // Indicador "GRABANDO": punto que late suavemente + texto en rojo
+    float pulse = 0.5f + 0.5f * sinf(millis() / 1000.0f * 2 * PI * 0.8f);
     c.setFont(&fonts::FreeSansBold9pt7b);
+    const char* label = "GRABANDO";
+    int tw = c.textWidth(label), gx = (W - (tw + 16)) / 2;
+    c.fillCircle(gx + 5, 31, 7, mixColor(C_BG, C_RED, 0.25f * pulse));  // halo
+    c.fillCircle(gx + 5, 31, 4, mixColor(0x7A1E16, C_RED, pulse));
     c.setTextDatum(middle_left);
-    c.setTextColor(C_TEXT);
-    c.drawString("REC", W / 2 - 8, 33);
+    c.setTextColor(C_RED);
+    c.drawString(label, gx + 16, 32);
 
     c.setFont(&fonts::FreeSansBold24pt7b);
     c.setTextDatum(middle_center);
     c.setTextColor(C_TEXT);
-    c.drawString(t, W / 2, 70);
+    c.drawString(t, W / 2, 66);
 
-    // Medidor de nivel en barras
-    const int bars = 24, bw = 6, gap = 3, total = bars * (bw + gap) - gap;
-    int x0 = (W - total) / 2, lit = micLevel * bars;
-    for (int i = 0; i < bars; i++) {
-      uint32_t col = i >= lit ? C_PANEL : i > bars * 0.8 ? C_RED : i > bars * 0.55 ? C_AMBER : C_GREEN;
-      c.fillRoundRect(x0 + i * (bw + gap), 98, bw, 10, 2, col);
+    // Onda de voz: historial del nivel, las barras antiguas se apagan hacia la izquierda
+    static float hist[44];
+    static uint32_t lastHist = 0;
+    if (millis() - lastHist >= 100) {
+      lastHist = millis();
+      memmove(hist, hist + 1, sizeof(hist) - sizeof(float));
+      hist[43] = micLevel;
+    }
+    const int n = 44, bw = 3, gap = 2, x0 = (W - (n * (bw + gap) - gap)) / 2, cy = 104;
+    for (int i = 0; i < n; i++) {
+      int h = 2 + (int)(std::min(1.0f, hist[i] * 1.6f) * 22);
+      uint32_t col = mixColor(C_PANEL, C_RED, 0.25f + 0.75f * i / (n - 1));
+      c.fillRoundRect(x0 + i * (bw + gap), cy - h / 2, bw, h, 1, col);
     }
   } else if (bleConnected && (xferTotal || millis() - lastXferMs < 3000)) {
     // Progreso global (lo que queda por pasar), no por parte: así no salta entre partes
