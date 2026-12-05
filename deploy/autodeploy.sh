@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Despliegue continuo del servidor (lo lanza grabadora-deploy.timer cada 2 min).
-# Si main tiene un commit nuevo cuyo job "Servidor" de GitHub Actions ha pasado,
-# actualiza, reinicia y comprueba la salud; si falla, vuelve al commit anterior.
+# Si main tiene un commit nuevo cuyos jobs "Servidor" y "App" de GitHub Actions han pasado,
+# actualiza (la app web se sirve directamente desde app/), reinicia el servidor si ha
+# cambiado y comprueba la salud; si falla, vuelve al commit anterior.
 set -euo pipefail
 REPO_API="https://api.github.com/repos/alejandrogomezl/grabadora"
 cd /opt/grabadora
@@ -11,17 +12,19 @@ LOCAL=$(git rev-parse HEAD)
 REMOTE=$(git rev-parse origin/main)
 [ "$LOCAL" = "$REMOTE" ] && exit 0
 
-CI=$(curl -fsS -H "Accept: application/vnd.github+json" "$REPO_API/commits/$REMOTE/check-runs?check_name=Servidor" \
-  | python3 -c 'import json,sys; r=json.load(sys.stdin)["check_runs"]; print(r[0]["conclusion"] or r[0]["status"] if r else "pendiente")')
-if [ "$CI" != "success" ]; then
-  echo "Commit ${REMOTE:0:7}: CI del servidor = $CI; no se despliega todavía"
-  exit 0
-fi
+for JOB in Servidor App; do
+  CI=$(curl -fsS -H "Accept: application/vnd.github+json" "$REPO_API/commits/$REMOTE/check-runs?check_name=$JOB" \
+    | python3 -c 'import json,sys; r=json.load(sys.stdin)["check_runs"]; print(r[0]["conclusion"] or r[0]["status"] if r else "pendiente")')
+  if [ "$CI" != "success" ]; then
+    echo "Commit ${REMOTE:0:7}: CI $JOB = $CI; no se despliega todavía"
+    exit 0
+  fi
+done
 
 CHANGED=$(git diff --name-only "$LOCAL" "$REMOTE")
 git reset -q --hard "$REMOTE"
 if ! grep -qE '^(server/|deploy/)' <<<"$CHANGED"; then
-  echo "Commit ${REMOTE:0:7}: sin cambios en el servidor"
+  echo "Commit ${REMOTE:0:7}: desplegado (sin reiniciar el servidor)"
   exit 0
 fi
 

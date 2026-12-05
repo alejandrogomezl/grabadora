@@ -52,7 +52,7 @@ const DEFAULTS = {
   sttBase: "https://api.groq.com/openai/v1", sttKey: "", sttModel: "whisper-large-v3-turbo", language: "es",
   llmProvider: "openai", llmBase: "https://api.groq.com/openai/v1", llmKey: "", llmModel: "openai/gpt-oss-120b",
   anthropicKey: "", anthropicModel: "claude-opus-5-5",
-  serverUrl: "https://grabadora.alejandrogl.es", serverToken: "", serverEmail: "",
+  serverUrl: location.hostname === "localhost" ? "https://grabadora.alejandrogl.es" : location.origin, serverToken: "", serverEmail: "",
   autoProcess: true,
 };
 function loadSettings() {

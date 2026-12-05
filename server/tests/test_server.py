@@ -92,3 +92,14 @@ def test_usuario_no_valido(server):
         mod.set_user("sin-arroba", "secreto123")
     with pytest.raises(ValueError):
         mod.set_user("a@b.com", "corta")
+
+
+def test_sirve_la_app(server):
+    _, client = server
+    r = client.get("/")
+    assert r.status_code == 200 and "<title>Grabadora</title>" in r.text
+    assert r.headers["cache-control"] == "no-cache"
+    assert client.get("/app.js").status_code == 200
+    assert client.get("/tests/codecs.test.mjs").status_code == 404
+    assert client.get("/api/health").json() == {"ok": True}
+    assert client.get("/api/recordings").status_code == 401

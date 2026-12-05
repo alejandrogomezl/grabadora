@@ -1,9 +1,10 @@
 name: CI/CD
 
 # - Prueba servidor y app, y compila el firmware en cada push y pull request.
-# - En main, si todo pasa, publica la app en GitHub Pages.
-#   El servidor del homelab (LXC 114) se actualiza solo: deploy/autodeploy.sh
-#   comprueba cada 2 min si hay un commit nuevo en main con el job "Servidor" en verde.
+# - App y servidor se sirven juntos en https://grabadora.alejandrogl.es (LXC 114), que se
+#   actualiza solo: deploy/autodeploy.sh comprueba cada 2 min si hay un commit nuevo en main
+#   con los jobs "Servidor" y "App" en verde.
+# - GitHub Pages (alejandrogl.es/grabadora) solo redirige a la dirección nueva.
 # - Con una etiqueta v*, publica el firmware en una release de GitHub.
 
 on:
@@ -81,7 +82,7 @@ jobs:
           path: dist/
 
   deploy-app:
-    name: Publicar app
+    name: Redirección en Pages
     needs: [server, app]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -94,8 +95,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
-      - name: Preparar sitio (sin pruebas)
-        run: rsync -a --exclude tests/ app/ _site/
+      - name: Preparar sitio de redirección
+        run: cp -r deploy/pages-redirect _site
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

@@ -1,6 +1,8 @@
 services:
   grabadora:
-    build: .
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
     container_name: grabadora
     restart: unless-stopped
     ports:

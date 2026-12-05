@@ -5,6 +5,7 @@ resumen, título) de cada grabación, y puede recuperarlos desde otro dispositiv
 
 Almacenamiento:  $DATA_DIR/users.json, $DATA_DIR/sessions.json y
                  $DATA_DIR/u/<usuario>/<grabación>/{meta.json,audio.ogg}
+App web:         la PWA de app/ se sirve en / (misma dirección que la API)
 Autenticación:   POST /api/login con correo y contraseña -> token de sesión;
                  después  Authorization: Bearer <token>
 
@@ -29,9 +30,11 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 DATA = Path(os.environ.get("DATA_DIR", "data"))
+APP_DIR = Path(os.environ.get("APP_DIR", Path(__file__).resolve().parent.parent / "app"))
 ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "https://alejandrogl.es").split(",") if o.strip()]
 SESSION_DAYS = 180
 MAX_AUDIO_BYTES = 200 * 1024 * 1024
@@ -42,6 +45,15 @@ META_FIELDS = {"id", "title", "titleEdited", "epoch", "duration", "status", "err
 DATA.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="Grabadora")
 app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_methods=["*"], allow_headers=["*"], max_age=3600)
+
+
+@app.middleware("http")
+async def no_cache_app(request: Request, call_next):
+    # La app se actualiza con cada despliegue: que el navegador revalide siempre
+    response = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 lock = threading.Lock()
 
 
@@ -252,6 +264,19 @@ def delete_recording(rec_id: str, user: dict = Depends(current_user)):
     if d.exists():
         shutil.rmtree(d)
     return {"ok": True}
+
+
+# --------------------------------------------------------------------- app web (al final: no tapa /api)
+
+class AppFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        if path.split("/")[0] == "tests":
+            raise HTTPException(404)
+        return await super().get_response(path, scope)
+
+
+if APP_DIR.is_dir():
+    app.mount("/", AppFiles(directory=APP_DIR, html=True), name="app")
 
 
 # --------------------------------------------------------------------- línea de órdenes
