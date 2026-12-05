@@ -52,7 +52,7 @@ const DEFAULTS = {
   sttBase: "https://api.groq.com/openai/v1", sttKey: "", sttModel: "whisper-large-v3-turbo", language: "es",
   llmProvider: "openai", llmBase: "https://api.groq.com/openai/v1", llmKey: "", llmModel: "openai/gpt-oss-120b",
   anthropicKey: "", anthropicModel: "claude-opus-5-5",
-  serverUrl: "", serverToken: "",
+  serverUrl: "https://grabadora.alejandrogl.es", serverToken: "", serverEmail: "",
   autoProcess: true,
 };
 function loadSettings() {
@@ -60,6 +60,10 @@ function loadSettings() {
   catch { return { ...DEFAULTS }; }
 }
 let settings = loadSettings();
+function saveSettings(fields) {
+  settings = { ...settings, ...fields };
+  localStorage.setItem("settings", JSON.stringify(settings));
+}
 
 // ------------------------------------------------------------------ estado y utilidades
 
@@ -238,6 +242,10 @@ async function api(path, opts = {}) {
   const r = await fetch(settings.serverUrl.replace(/\/$/, "") + "/api" + path, {
     ...opts, headers: { Authorization: `Bearer ${settings.serverToken}`, ...(opts.headers || {}) },
   });
+  if (r.status === 401 && !path.startsWith("/login")) {
+    saveSettings({ serverToken: "", serverEmail: "" });
+    toast("La sesión del servidor ha caducado: inicia sesión en Ajustes");
+  }
   if (!r.ok) throw new Error(`Servidor: ${r.status} ${await r.text()}`);
   return r;
 }
@@ -448,6 +456,7 @@ function renderSettings() {
     else el.value = v;
   }
   toggleProvider();
+  renderAccount();
   navigator.storage?.estimate?.().then(e => {
     $("#storageInfo").textContent = `Espacio usado en el móvil: ${(e.usage / 1048576).toFixed(1)} MB`;
   });
@@ -464,22 +473,41 @@ $("#loadModels").onclick = async () => {
     toast(`${models.length} modelos cargados: toca el campo Modelo para elegir`);
   } catch (e) { toast(e.message); }
 };
-$("#testServer").onclick = async () => {
-  const url = form.elements.serverUrl.value.trim().replace(/\/$/, ""), token = form.elements.serverToken.value.trim();
+function renderAccount() {
+  $("#loggedIn").hidden = !settings.serverToken;
+  $("#loggedOut").hidden = !!settings.serverToken;
+  $("#loggedEmail").textContent = settings.serverEmail;
+}
+$("#loginBtn").onclick = async () => {
+  const url = form.elements.serverUrl.value.trim().replace(/\/$/, "");
   try {
-    const r = await fetch(`${url}/api/recordings`, { headers: { Authorization: `Bearer ${token}` } });
-    toast(r.ok ? `Conectado: ${(await r.json()).length} grabaciones en el servidor` : `El servidor respondió ${r.status}`);
-  } catch (e) { toast(`No se puede conectar: ${e.message}`); }
+    const r = await fetch(`${url}/api/login`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: $("#loginEmail").value, password: $("#loginPassword").value }),
+    });
+    const d = await r.json();
+    if (!r.ok) return toast(d.detail || `Error ${r.status}`);
+    saveSettings({ serverUrl: url, serverToken: d.token, serverEmail: d.email });
+    $("#loginPassword").value = "";
+    renderAccount();
+    toast("Sesión iniciada");
+    syncServer();
+  } catch (e) { toast(`No se puede conectar con el servidor: ${e.message}`); }
+};
+$("#logoutBtn").onclick = async () => {
+  await api("/logout", { method: "POST" }).catch(() => {});
+  saveSettings({ serverToken: "", serverEmail: "" });
+  renderAccount();
 };
 form.onsubmit = e => {
   e.preventDefault();
   const next = { ...settings };
   for (const k of Object.keys(DEFAULTS)) {
+    if (k === "serverToken" || k === "serverEmail") continue;
     const el = form.elements[k];
     if (el) next[k] = el.type === "checkbox" ? el.checked : el.value.trim();
   }
-  settings = next;
-  localStorage.setItem("settings", JSON.stringify(settings));
+  saveSettings(next);
   toast("Ajustes guardados");
   history.back();
   syncServer();
@@ -489,16 +517,6 @@ form.onsubmit = e => {
 
 function route() {
   const h = location.hash;
-  // Enlace de configuración: #/config?server=...&token=...
-  if (h.startsWith("#/config?")) {
-    const q = new URLSearchParams(h.slice(h.indexOf("?") + 1));
-    settings = { ...settings, serverUrl: q.get("server") || settings.serverUrl, serverToken: q.get("token") || settings.serverToken };
-    localStorage.setItem("settings", JSON.stringify(settings));
-    toast("Servidor configurado");
-    history.replaceState(null, "", location.pathname);
-    syncServer();
-    return route();
-  }
   if (h.startsWith("#/r/")) openDetail(decodeURIComponent(h.slice(4)));
   else if (h === "#/ajustes") { show("viewSettings"); renderSettings(); }
   else { current = null; show("viewList"); renderList(); }

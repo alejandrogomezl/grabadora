@@ -1,0 +1,118 @@
+name: CI/CD
+
+# - Prueba servidor y app, y compila el firmware en cada push y pull request.
+# - En main, si todo pasa, publica la app en GitHub Pages.
+#   El servidor del homelab (LXC 114) se actualiza solo: deploy/autodeploy.sh
+#   comprueba cada 2 min si hay un commit nuevo en main con el job "Servidor" en verde.
+# - Con una etiqueta v*, publica el firmware en una release de GitHub.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Servidor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"   # la del LXC (Debian 12)
+          cache: pip
+          cache-dependency-path: server/requirements*.txt
+      - run: pip install -r server/requirements.txt -r server/requirements-dev.txt
+      - run: python -m pytest -q server/tests
+
+  app:
+    name: App
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+      - name: Sintaxis
+        run: for f in app/*.js; do node --check "$f"; done
+      - name: Pruebas de formatos de audio
+        run: node --test app/tests/*.test.mjs
+
+  firmware:
+    name: Firmware
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            firmware/.pio/libdeps
+          key: pio-${{ hashFiles('firmware/platformio.ini') }}
+      - run: pip install platformio==6.2.0
+      - run: pio run -d firmware
+      - name: Reunir binarios
+        run: |
+          mkdir -p dist
+          B=firmware/.pio/build/sticks3
+          cp $B/firmware.bin $B/bootloader.bin $B/partitions.bin dist/
+          cat > dist/LEEME.txt <<'TXT'
+          Flashear el StickS3 por USB (esptool):
+            esptool.py --chip esp32s3 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0x10000 firmware.bin
+          Solo actualizar la aplicación:
+            esptool.py --chip esp32s3 write_flash 0x10000 firmware.bin
+          TXT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-sticks3
+          path: dist/
+
+  deploy-app:
+    name: Publicar app
+    needs: [server, app]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: app
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+  release-firmware:
+    name: Release del firmware
+    needs: [firmware, server, app]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware-sticks3
+          path: dist
+      - run: cd dist && zip -q ../firmware-sticks3-${{ github.ref_name }}.zip *
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" firmware-sticks3-*.zip dist/firmware.bin --repo "${{ github.repository }}" --generate-notes

@@ -1,0 +1,7 @@
+[Unit]
+Description=Despliegue continuo del servidor de grabaciones
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/grabadora/deploy/autodeploy.sh

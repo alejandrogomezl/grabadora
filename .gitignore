@@ -4,3 +4,4 @@ tools/adpcm_encode
 .DS_Store
 server/.env
 server/data/
+__pycache__/

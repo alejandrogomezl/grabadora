@@ -6,7 +6,8 @@
 #
 # Sin IP usa DHCP; para publicarlo con dynproxy conviene fija, p. ej. "192.168.1.20/24,gw=192.168.1.1".
 #
-# Al terminar muestra la IP del contenedor y el token para la app.
+# Crea también el usuario de la app: ADMIN_EMAIL=... ADMIN_PASSWORD=... bash proxmox-lxc.sh ...
+# (si no se pasan, se pide el correo y la contraseña).
 set -euo pipefail
 
 CTID="${1:-$(pvesh get /cluster/nextid)}"
@@ -37,7 +38,8 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 
-TOKEN=$(openssl rand -hex 24)
+ADMIN_EMAIL="${ADMIN_EMAIL:-$(read -rp "Correo del usuario de la app: " e; echo "$e")}"
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-$(read -rsp "Contraseña: " p; echo "$p")}"
 pct exec "$CTID" -- bash -s <<EOF
 set -e
 export DEBIAN_FRONTEND=noninteractive
@@ -48,7 +50,6 @@ python3 -m venv /opt/grabadora/venv
 /opt/grabadora/venv/bin/pip install -q -r /opt/grabadora/server/requirements.txt
 useradd --system --home /var/lib/grabadora --create-home grabadora
 cat > /etc/grabadora.env <<ENV
-GRABADORA_TOKEN=$TOKEN
 ALLOWED_ORIGINS=https://alejandrogl.es
 DATA_DIR=/var/lib/grabadora/data
 ENV
@@ -71,7 +72,13 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 systemctl enable --now grabadora
+install -m 644 /opt/grabadora/deploy/grabadora-deploy.service /opt/grabadora/deploy/grabadora-deploy.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now grabadora-deploy.timer
 EOF
+
+pct exec "$CTID" -- env GRABADORA_PASSWORD="$ADMIN_PASSWORD" DATA_DIR=/var/lib/grabadora/data \
+  runuser -u grabadora -- /opt/grabadora/venv/bin/python /opt/grabadora/server/server.py add-user "$ADMIN_EMAIL"
 
 sleep 2
 pct exec "$CTID" -- curl -fsS http://127.0.0.1:8080/api/health >/dev/null && echo "Servidor en marcha."
@@ -79,7 +86,8 @@ cat <<MSG
 
 LXC $CTID listo.
   Backend para dynproxy:  http://$IP:8080
-  Token para la app:      $TOKEN
+  Usuario de la app:      $ADMIN_EMAIL
+  Se actualiza solo con cada commit en main que pase la CI (grabadora-deploy.timer).
 
 Para actualizar más adelante:  pct exec $CTID -- bash /opt/grabadora/deploy/update.sh
 MSG

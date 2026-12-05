@@ -1,0 +1,9 @@
+[Unit]
+Description=Comprueba cada 2 min si hay que desplegar el servidor de grabaciones
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

@@ -92,11 +92,18 @@
         <label>Modelo<input name="anthropicModel" placeholder="claude-opus-5-5"></label>
       </div>
 
-      <h3>Servidor (copia de seguridad)</h3>
-      <p class="hint">Opcional. Guarda audio, transcripción y resumen en tu servidor y los recupera en otros dispositivos.</p>
-      <label>URL<input name="serverUrl" type="url" placeholder="https://grabadora.tudominio.com"></label>
-      <label>Token<input name="serverToken" type="password" autocomplete="off"></label>
-      <button type="button" id="testServer">Probar conexión</button>
+      <h3>Cuenta en el servidor</h3>
+      <p class="hint">Guarda audio, transcripción y resumen en tu servidor y los recupera en otros dispositivos.</p>
+      <label>URL del servidor<input name="serverUrl" type="url" placeholder="https://grabadora.alejandrogl.es"></label>
+      <div id="loggedOut">
+        <label>Correo<input id="loginEmail" type="email" autocomplete="username"></label>
+        <label>Contraseña<input id="loginPassword" type="password" autocomplete="current-password"></label>
+        <button type="button" class="primary" id="loginBtn">Iniciar sesión</button>
+      </div>
+      <div id="loggedIn" hidden>
+        <p>Sesión iniciada como <strong id="loggedEmail"></strong></p>
+        <button type="button" id="logoutBtn">Cerrar sesión</button>
+      </div>
 
       <h3>Procesado</h3>
       <label class="check"><input type="checkbox" name="autoProcess"> Transcribir y resumir al terminar cada grabación</label>
