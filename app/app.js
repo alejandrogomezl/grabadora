@@ -489,6 +489,16 @@ form.onsubmit = e => {
 
 function route() {
   const h = location.hash;
+  // Enlace de configuración: #/config?server=...&token=...
+  if (h.startsWith("#/config?")) {
+    const q = new URLSearchParams(h.slice(h.indexOf("?") + 1));
+    settings = { ...settings, serverUrl: q.get("server") || settings.serverUrl, serverToken: q.get("token") || settings.serverToken };
+    localStorage.setItem("settings", JSON.stringify(settings));
+    toast("Servidor configurado");
+    history.replaceState(null, "", location.pathname);
+    syncServer();
+    return route();
+  }
   if (h.startsWith("#/r/")) openDetail(decodeURIComponent(h.slice(4)));
   else if (h === "#/ajustes") { show("viewSettings"); renderSettings(); }
   else { current = null; show("viewList"); renderList(); }

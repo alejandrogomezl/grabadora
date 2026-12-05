@@ -2,7 +2,9 @@
 # Crea en Proxmox un LXC Debian 12 con el servidor de grabaciones.
 # Ejecutar en el host Proxmox como root:
 #
-#   bash proxmox-lxc.sh [CTID] [STORAGE] [BRIDGE]
+#   bash proxmox-lxc.sh [CTID] [STORAGE] [BRIDGE] [IP/CIDR,gw=GATEWAY]
+#
+# Sin IP usa DHCP; para publicarlo con dynproxy conviene fija, p. ej. "192.168.1.20/24,gw=192.168.1.1".
 #
 # Al terminar muestra la IP del contenedor y el token para la app.
 set -euo pipefail
@@ -10,6 +12,7 @@ set -euo pipefail
 CTID="${1:-$(pvesh get /cluster/nextid)}"
 STORAGE="${2:-local-lvm}"
 BRIDGE="${3:-vmbr0}"
+NET="${4:-dhcp}"
 HOSTNAME="grabadora"
 REPO="https://github.com/alejandrogomezl/grabadora.git"
 
@@ -24,7 +27,7 @@ fi
 echo "Creando LXC $CTID ($HOSTNAME) en $STORAGE..."
 pct create "$CTID" "$TEMPLATE" \
   --hostname "$HOSTNAME" --cores 1 --memory 512 --swap 512 \
-  --rootfs "$STORAGE:8" --net0 "name=eth0,bridge=$BRIDGE,ip=dhcp" \
+  --rootfs "$STORAGE:8" --net0 "name=eth0,bridge=$BRIDGE,ip=$NET" \
   --unprivileged 1 --features nesting=1 --onboot 1 --start 1
 
 echo "Esperando red..."
@@ -39,7 +42,7 @@ pct exec "$CTID" -- bash -s <<EOF
 set -e
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq git python3-venv >/dev/null
+apt-get install -y -qq git python3-venv curl >/dev/null
 git clone -q $REPO /opt/grabadora
 python3 -m venv /opt/grabadora/venv
 /opt/grabadora/venv/bin/pip install -q -r /opt/grabadora/server/requirements.txt
