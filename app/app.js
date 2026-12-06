@@ -120,6 +120,7 @@ function renderDevice() {
   const on = rec.connected;
   $("#devDot").className = "dev-icon" + (st?.rec ? " rec" : on ? " on" : rec.reconnecting ? " search" : "");
   $("#connect").textContent = on ? "Desconectar" : rec.reconnecting ? "Dejar de buscar" : "Conectar";
+  $("#connect").classList.toggle("ghost", on || rec.reconnecting);
   $("#remoteRec").hidden = !on || $("#viewList").hidden;
   if (!on) {
     $("#devTitle").textContent = rec.reconnecting ? "Buscando el StickS3…" : "StickS3";
@@ -323,11 +324,15 @@ async function ensureAudio(id) {
 
 // ------------------------------------------------------------------ vistas
 
+// Pantalla ancha (ordenador, tableta): lista a la izquierda y detalle o ajustes a la derecha
+const WIDE = matchMedia("(min-width: 900px)");
 function show(view) {
-  for (const v of ["viewList", "viewDetail", "viewSettings"]) $(`#${v}`).hidden = v !== view;
-  $("#back").hidden = view === "viewList";
-  $("#openSettings").hidden = view !== "viewList";
-  $("#heading").textContent = view === "viewSettings" ? "Ajustes" : view === "viewDetail" ? "" : "Grabaciones";
+  const wide = WIDE.matches;
+  for (const v of ["viewList", "viewDetail", "viewSettings"]) $(`#${v}`).hidden = v !== view && !(wide && v === "viewList");
+  $("#viewEmpty").hidden = !(wide && view === "viewList");
+  $("#back").hidden = view === "viewList" || wide;
+  $("#openSettings").hidden = view !== "viewList" && !wide;
+  $("#heading").textContent = wide ? "Grabaciones" : view === "viewSettings" ? "Ajustes" : view === "viewDetail" ? "" : "Grabaciones";
   $("#player").hidden = view !== "viewDetail";
   if (view !== "viewDetail") $("#audio").pause();
   renderDevice();
@@ -373,7 +378,7 @@ async function renderList() {
     const badge = live ? `<span class="badge live">Grabando</span>`
       : r.status === "listo" ? "" : `<span class="badge ${r.status === "error" ? "error" : r.status === "nuevo" ? "" : "work"}">${esc(STATUS_LABEL[r.status] || r.status)}</span>`;
     const excerpt = plain(r.summary?.summary) || (r.transcript?.text ?? "");
-    html += `<button class="item" data-id="${esc(r.id)}">
+    html += `<button class="item${current?.id === r.id ? " sel" : ""}" data-id="${esc(r.id)}">
       <div class="item-main">
         <div class="t">${esc(r.title || (live ? "Grabación en curso" : "Grabación sin título"))}</div>
         ${excerpt ? `<div class="ex">${esc(excerpt.slice(0, 220))}</div>` : ""}
@@ -396,6 +401,7 @@ async function openDetail(id) {
   show("viewDetail");
   renderDetail();
   renderPlayer();
+  if (WIDE.matches) renderList();
   try {
     current = await ensureAudio(id);
     if (audioUrl) URL.revokeObjectURL(audioUrl);
@@ -616,6 +622,7 @@ function refresh() {
   if (!$("#viewDetail").hidden) renderDetail();
 }
 window.onhashchange = route;
+WIDE.addEventListener("change", route);
 $("#back").onclick = () => (history.length > 1 ? history.back() : (location.hash = "#/"));
 $("#openSettings").onclick = () => (location.hash = "#/ajustes");
 
