@@ -3,7 +3,7 @@ const SVC = "9a1f0001-6c3b-4f43-9b6e-6a8f4c1d2e01";
 const CMD = "9a1f0002-6c3b-4f43-9b6e-6a8f4c1d2e01";
 const RESP = "9a1f0003-6c3b-4f43-9b6e-6a8f4c1d2e01";
 const DATA = "9a1f0004-6c3b-4f43-9b6e-6a8f4c1d2e01";
-const BLOCK = 16 * 1024;     // se pide por bloques: un fallo solo repite el bloque
+const BLOCK = 64 * 1024;     // se pide por bloques (una parte cabe en uno): un fallo solo repite el bloque
 const STALL_MS = 5000;       // sin datos durante este tiempo -> se vuelve a pedir
 
 // Dos formas de traer los datos:

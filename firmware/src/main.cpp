@@ -188,7 +188,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     xferBytesSession = 0;
     Serial.printf("[ble] conectado %s intervalo=%u\n", info.getAddress().toString().c_str(), info.getConnInterval());
     s->setDataLen(info.getConnHandle(), 251);                  // paquetes de enlace largos
-    s->updateConnParams(info.getConnHandle(), 6, 24, 0, 500);  // 7.5-30 ms: rápido y aceptado por Android
+    s->updatePhy(info.getConnHandle(), BLE_GAP_LE_PHY_2M_MASK, BLE_GAP_LE_PHY_2M_MASK, 0);  // 2 Mbit/s si se puede
+    s->updateConnParams(info.getConnHandle(), 12, 24, 0, 500);  // 15-30 ms: lo más rápido que aceptan Apple y Android
   }
   void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
     Serial.printf("[ble] desconectado motivo=0x%x\n", reason);
@@ -200,6 +201,9 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   void onMTUChange(uint16_t mtu, NimBLEConnInfo&) override {
     Serial.printf("[ble] MTU=%u\n", mtu);
     bleMtu = mtu;
+  }
+  void onPhyUpdate(NimBLEConnInfo&, uint8_t txPhy, uint8_t rxPhy) override {
+    Serial.printf("[ble] PHY tx=%u rx=%u\n", txPhy, rxPhy);
   }
   void onConnParamsUpdate(NimBLEConnInfo& info) override {
     Serial.printf("[ble] intervalo=%u x1.25ms\n", info.getConnInterval());
@@ -278,9 +282,17 @@ static void sendFile(const String& id, uint32_t offset, uint32_t len) {
     xSemaphoreGive(fsMutex);
     if (n == 0) break;
     memcpy(pkt, &offset, 4);
+    // Si el otro lado deja de recibir sin desconectar, no quedarse esperando para siempre
+    uint32_t waitStart = millis();
     while (!dataChr->notify(pkt, n + 4)) {
       if (!bleConnected || abortTransfer) break;
-      vTaskDelay(pdMS_TO_TICKS(2));
+      if (millis() - waitStart > 4000) {
+        Serial.println("[ble] envío atascado: se corta la conexión");
+        abortTransfer = true;
+        NimBLEDevice::getServer()->disconnect(NimBLEDevice::getServer()->getPeerInfo(0).getConnHandle());
+        break;
+      }
+      vTaskDelay(pdMS_TO_TICKS(1));
     }
     if (!bleConnected || abortTransfer) break;
     offset += n;
@@ -378,6 +390,7 @@ static void cmdTask(void*) {
 static void setupBle() {
   NimBLEDevice::init(DEVICE_NAME);
   NimBLEDevice::setMTU(517);
+  NimBLEDevice::setDefaultPhy(BLE_GAP_LE_PHY_2M_MASK, BLE_GAP_LE_PHY_2M_MASK);
   NimBLEDevice::setPower(9);
   NimBLEServer* server = NimBLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
