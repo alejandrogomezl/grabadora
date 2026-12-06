@@ -24,6 +24,7 @@ export class Recorder extends EventTarget {
   #download = null;
   #writing = Promise.resolve();
   #manualDisconnect = false;
+  reconnecting = false;
   #onRespBound = e => this.#onResp(e.target.value);
   #onDataBound = e => this.#onData(e.target.value);
 
@@ -55,23 +56,31 @@ export class Recorder extends EventTarget {
   }
 
   disconnect() {
-    this.#manualDisconnect = true;
+    this.#manualDisconnect = true;  // también detiene la búsqueda automática
+    this.reconnecting = false;
     this.device?.gatt.disconnect();
   }
 
-  // Android corta a veces la conexión: reconectar solo, con esperas crecientes
+  // Conexión perdida (Android la corta a veces, o el StickS3 se ha alejado): reintentar
+  // mientras la app esté abierta, con esperas crecientes hasta una cada 20 s
   async #onDisconnected() {
     this.status = null;
     this.#finish(new Error("Se perdió la conexión"));
+    if (this.#manualDisconnect || this.reconnecting) return this.dispatchEvent(new Event("disconnected"));
+    this.reconnecting = true;  // un intento fallido también avisa: no lanzar otra búsqueda
     this.dispatchEvent(new Event("disconnected"));
-    if (this.#manualDisconnect) return;
-    for (const wait of [1000, 2000, 4000, 8000, 15000]) {
-      await new Promise(r => setTimeout(r, wait));
-      if (this.connected || this.#manualDisconnect) return;
-      try {
-        await this.connect();
-        return;
-      } catch { /* siguiente intento */ }
+    try {
+      for (let i = 0; ; i++) {
+        await new Promise(r => setTimeout(r, [1000, 2000, 4000, 8000, 15000][i] ?? 20000));
+        if (this.connected || this.#manualDisconnect) return;
+        try {
+          await this.connect();
+          return;
+        } catch { /* siguiente intento */ }
+      }
+    } finally {
+      this.reconnecting = false;
+      this.dispatchEvent(new Event("disconnected"));  // repintar el estado
     }
   }
 

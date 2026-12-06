@@ -119,11 +119,13 @@ function renderDevice() {
   const st = rec.status;
   const on = rec.connected;
   $("#devDot").className = "dot" + (st?.rec ? " rec" : on ? " on" : "");
-  $("#connect").textContent = on ? "Desconectar" : "Conectar";
+  $("#connect").textContent = on ? "Desconectar" : rec.reconnecting ? "Dejar de buscar" : "Conectar";
   $("#remoteRec").hidden = !on;
   if (!on) {
-    $("#devTitle").textContent = "StickS3 desconectado";
-    $("#devSub").textContent = "Pulsa conectar con la grabadora encendida cerca";
+    $("#devTitle").textContent = rec.reconnecting ? "Buscando el StickS3…" : "StickS3 desconectado";
+    $("#devSub").textContent = rec.reconnecting
+      ? "Se conectará solo cuando esté cerca y pasará lo grabado; deja la app abierta"
+      : "Pulsa conectar con la grabadora encendida cerca";
     $("#devDiag").textContent = "";
     return;
   }
@@ -205,7 +207,7 @@ rec.addEventListener("status", e => {
 });
 
 $("#connect").onclick = async () => {
-  if (rec.connected) return rec.disconnect();
+  if (rec.connected || rec.reconnecting) return rec.disconnect(), renderDevice();
   try { await rec.connect(); }
   catch (e) { if (e.name !== "NotFoundError") toast(e.message); }
 };

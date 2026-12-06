@@ -72,6 +72,7 @@ static NimBLECharacteristic* respChr;
 static NimBLECharacteristic* dataChr;
 static volatile bool bleConnected = false;
 static volatile uint16_t bleMtu = 23;
+static volatile uint32_t hiddenUntil = 0;  // depuración: sin anunciarse hasta entonces
 static volatile uint16_t mtuCap = 0;  // depuración: simular un móvil con paquetes pequeños
 
 static volatile bool recording = false;
@@ -196,7 +197,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     bleConnected = false;
     abortTransfer = true;
     bleMtu = 23;
-    NimBLEDevice::startAdvertising();
+    if (!hiddenUntil) NimBLEDevice::startAdvertising();
   }
   void onMTUChange(uint16_t mtu, NimBLEConnInfo&) override {
     Serial.printf("[ble] MTU=%u\n", mtu);
@@ -365,6 +366,11 @@ static void handleCommand(String cmd) {
   } else if (cmd == "drop") {  // depuración: simula que el móvil pierde la conexión
     auto server = NimBLEDevice::getServer();
     for (auto h : server->getPeerDevices()) server->disconnect(h);
+  } else if (cmd.startsWith("hide ")) {  // depuración: simula que el StickS3 se aleja N segundos
+    hiddenUntil = millis() + cmd.substring(5).toInt() * 1000UL;
+    auto server = NimBLEDevice::getServer();
+    for (auto h : server->getPeerDevices()) server->disconnect(h);
+    NimBLEDevice::stopAdvertising();
   }
   sendLine(statusJson());
 }
@@ -772,6 +778,10 @@ void setup() {
 
 void loop() {
   M5.update();
+  if (hiddenUntil && (int32_t)(millis() - hiddenUntil) > 0) {
+    hiddenUntil = 0;
+    NimBLEDevice::startAdvertising();
+  }
 
   if (M5.BtnA.wasClicked()) {
     touchActivity();
