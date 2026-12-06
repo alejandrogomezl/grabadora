@@ -118,24 +118,24 @@ function audioSegments(r) {
 function renderDevice() {
   const st = rec.status;
   const on = rec.connected;
-  $("#devDot").className = "dot" + (st?.rec ? " rec" : on ? " on" : "");
+  $("#devDot").className = "dev-icon" + (st?.rec ? " rec" : on ? " on" : rec.reconnecting ? " search" : "");
   $("#connect").textContent = on ? "Desconectar" : rec.reconnecting ? "Dejar de buscar" : "Conectar";
-  $("#remoteRec").hidden = !on;
+  $("#remoteRec").hidden = !on || $("#viewList").hidden;
   if (!on) {
-    $("#devTitle").textContent = rec.reconnecting ? "Buscando el StickS3…" : "StickS3 desconectado";
+    $("#devTitle").textContent = rec.reconnecting ? "Buscando el StickS3…" : "StickS3";
     $("#devSub").textContent = rec.reconnecting
-      ? "Se conectará solo cuando esté cerca y pasará lo grabado; deja la app abierta"
-      : "Pulsa conectar con la grabadora encendida cerca";
+      ? "Se conectará solo al estar cerca y pasará lo grabado"
+      : "Sin conectar · enciéndelo cerca y pulsa Conectar";
     $("#devDiag").textContent = "";
     return;
   }
-  $("#devTitle").textContent = st?.rec ? `Grabando · ${fmtTs(st.secs)}` : syncing ? "Pasando al móvil…" : "StickS3 conectado";
+  $("#devTitle").textContent = st?.rec ? `Grabando · ${fmtTs(st.secs)}` : syncing ? "Pasando al móvil…" : "StickS3";
   const diag = st ? [`paquete ${st.mtu - 3} B`, rec.readMode ? "modo lectura" : "", rec.rate ? `${(rec.rate / 1024).toFixed(1)} KB/s` : "",
     ["fallo", "watchdog", "bateria"].includes(st.reset) ? `último reinicio: ${st.reset}` : ""].filter(Boolean).join(" · ") : "";
   $("#devSub").textContent = !st ? "Leyendo estado…"
-    : `Batería ${st.bat}%${st.chg ? " (cargando)" : ""} · ${st.pendingSecs ? fmtDur(st.pendingSecs) + " por pasar · " : ""}${fmtDur(st.freeSecs)} libres`;
+    : `${st.chg ? "Cargando" : "Batería"} ${st.bat}% · ${st.pendingSecs ? fmtDur(st.pendingSecs) + " por pasar · " : ""}${Math.floor(st.freeSecs / 60)} min libres`;
   $("#devDiag").textContent = diag;
-  $("#remoteRec").textContent = st?.rec ? "■ Parar grabación" : "● Grabar";
+  $("#recLabel").textContent = st?.rec ? `Parar · ${fmtTs(st.secs)}` : "Grabar";
   $("#remoteRec").classList.toggle("on", !!st?.rec);
 }
 
@@ -327,24 +327,66 @@ function show(view) {
   for (const v of ["viewList", "viewDetail", "viewSettings"]) $(`#${v}`).hidden = v !== view;
   $("#back").hidden = view === "viewList";
   $("#openSettings").hidden = view !== "viewList";
-  $("#heading").textContent = view === "viewSettings" ? "Ajustes" : view === "viewDetail" ? "" : "Grabadora";
+  $("#heading").textContent = view === "viewSettings" ? "Ajustes" : view === "viewDetail" ? "" : "Grabaciones";
+  $("#player").hidden = view !== "viewDetail";
+  if (view !== "viewDetail") $("#audio").pause();
+  renderDevice();
   window.scrollTo(0, 0);
 }
 
+const ICON = {
+  chevron: `<svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>`,
+  cloud: `<svg viewBox="0 0 24 24"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>`,
+  mic: `<svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg>`,
+  doc: `<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`,
+  check: `<svg viewBox="0 0 24 24"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>`,
+  flag: `<svg viewBox="0 0 24 24"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>`,
+  star: `<svg viewBox="0 0 24 24"><polygon points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.8 5.8 21 7 14.1 2 9.3 8.9 8.3 12 2"/></svg>`,
+  list: `<svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="3.5" cy="6" r=".5"/><circle cx="3.5" cy="12" r=".5"/><circle cx="3.5" cy="18" r=".5"/></svg>`,
+  users: `<svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
+  play: `<polygon points="7 4 20 12 7 20"/>`,
+  pause: `<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>`,
+};
+const plain = md => String(md || "").replace(/[#*_`>\[\]-]+/g, " ").replace(/\s+/g, " ").trim();
+const dayLabel = epoch => {
+  if (!epoch) return "Sin fecha";
+  const d = new Date(epoch * 1000), today = new Date();
+  const days = Math.round((new Date(today.toDateString()) - new Date(d.toDateString())) / 86400000);
+  if (days === 0) return "Hoy";
+  if (days === 1) return "Ayer";
+  const label = d.toLocaleDateString("es-ES", { weekday: "long", day: "numeric", month: "long", ...(d.getFullYear() !== today.getFullYear() && { year: "numeric" }) });
+  return label[0].toUpperCase() + label.slice(1);
+};
+const fmtTime = epoch => epoch ? new Date(epoch * 1000).toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" }) : "";
+const STATUS_LABEL = { nuevo: "Sin procesar", transcribiendo: "Transcribiendo…", resumiendo: "Resumiendo…", error: "Error" };
+
 async function renderList() {
-  const recs = (await db.all()).sort((a, b) => b.epoch - a.epoch);
-  $("#list").innerHTML = recs.map(r => {
+  const q = $("#search").value.trim().toLowerCase();
+  const recs = (await db.all()).sort((a, b) => b.epoch - a.epoch)
+    .filter(r => !q || [r.title, r.summary?.summary, r.transcript?.text].some(x => x?.toLowerCase().includes(q)));
+  let html = "", lastDay = null;
+  for (const r of recs) {
+    const day = dayLabel(r.epoch);
+    if (day !== lastDay) html += `<div class="day">${esc(day)}</div>`;
+    lastDay = day;
     const live = r.complete === false;
-    const badge = live ? `<span class="badge live">● grabando</span>`
-      : r.status !== "listo" ? `<span class="badge ${r.status === "error" ? "error" : ""}">${esc(r.status === "nuevo" ? "sin procesar" : r.status)}</span>` : "";
-    return `<button class="item" data-id="${esc(r.id)}">
-      <div class="t">${esc(r.title || (live ? "Grabación en curso" : "Grabación sin procesar"))}</div>
-      <div class="m">${fmtDate(r.epoch)} · ${fmtDur(r.duration)} ${badge}
-        ${serverOn() && r.complete && r.serverAt === r.updatedAt && r.serverAudio ? `<span class="cloud" title="Guardada en el servidor">☁</span>` : ""}</div>
+    const badge = live ? `<span class="badge live">Grabando</span>`
+      : r.status === "listo" ? "" : `<span class="badge ${r.status === "error" ? "error" : r.status === "nuevo" ? "" : "work"}">${esc(STATUS_LABEL[r.status] || r.status)}</span>`;
+    const excerpt = plain(r.summary?.summary) || (r.transcript?.text ?? "");
+    html += `<button class="item" data-id="${esc(r.id)}">
+      <div class="item-main">
+        <div class="t">${esc(r.title || (live ? "Grabación en curso" : "Grabación sin título"))}</div>
+        ${excerpt ? `<div class="ex">${esc(excerpt.slice(0, 220))}</div>` : ""}
+        <div class="m"><span>${fmtTime(r.epoch)}</span><span>·</span><span>${fmtDur(r.duration)}</span>${badge}
+          ${serverOn() && r.complete && r.serverAt === r.updatedAt && r.serverAudio ? `<span class="cloud" title="Guardada en el servidor">${ICON.cloud}</span>` : ""}</div>
+      </div>${ICON.chevron}
     </button>`;
-  }).join("") || `<p class="empty">Aún no hay grabaciones en el móvil.<br>Graba con el botón A del StickS3 y conéctalo.</p>`;
+  }
+  $("#list").innerHTML = html || (q ? `<p class="empty">Nada coincide con «${esc(q)}».</p>`
+    : `<p class="empty">${ICON.mic}Aún no hay grabaciones.<br>Graba con el botón A del StickS3 y conéctalo.</p>`);
   document.querySelectorAll(".item").forEach(el => (el.onclick = () => (location.hash = `#/r/${encodeURIComponent(el.dataset.id)}`)));
 }
+$("#search").oninput = renderList;
 
 let audioUrl = null;
 async function openDetail(id) {
@@ -353,6 +395,7 @@ async function openDetail(id) {
   tab = current.summary ? "summary" : current.transcript ? "transcript" : "summary";
   show("viewDetail");
   renderDetail();
+  renderPlayer();
   try {
     current = await ensureAudio(id);
     if (audioUrl) URL.revokeObjectURL(audioUrl);
@@ -368,38 +411,42 @@ function renderDetail() {
   if (!r) return;
   const live = r.complete === false;
   if (document.activeElement !== $("#dTitle")) $("#dTitle").textContent = r.title || (live ? "Grabación en curso" : "Grabación sin procesar");
-  $("#dMeta").textContent = `${fmtDate(r.epoch)} · ${fmtDur(r.duration)}${r.transcript?.language ? " · " + r.transcript.language : ""}`;
+  const LANGS = { es: "Español", spanish: "Español", en: "Inglés", english: "Inglés", ca: "Catalán", fr: "Francés", pt: "Portugués", de: "Alemán", it: "Italiano" };
+  const lang = r.transcript?.language;
+  $("#dMeta").innerHTML = [fmtDate(r.epoch), fmtDur(r.duration), lang && (LANGS[lang.toLowerCase()] || lang), r.summary?.participants?.length && `${r.summary.participants.length} participantes`]
+    .filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join("");
   const st = $("#dStatus");
   st.hidden = !live && (r.status === "listo" || (r.status === "nuevo" && !processing.has(r.id)));
-  st.className = "status" + (r.status === "error" ? " error" : "");
-  st.textContent = live ? "Grabando: el audio llega al móvil cada 30 s. Se procesará al terminar."
+  st.className = "status" + (r.status === "error" ? " error" : live ? " live" : "");
+  st.textContent = live ? "Grabando: el audio llega al móvil cada 30 s y se procesará al terminar."
     : r.status === "error" ? `Error: ${r.error}` : `Procesando: ${r.status}…`;
   $("#process").hidden = live;
-  $("#process").textContent = r.transcript ? "Volver a transcribir" : "Transcribir y resumir";
+  $("#process").querySelector("span").textContent = r.transcript ? "Volver a transcribir" : "Transcribir y resumir";
   $("#resummarize").hidden = !r.transcript || live;
   document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === tab));
 
   const s = r.summary, t = r.transcript;
   let html = "";
+  const card = (icon, title, inner) => `<section class="card"><h3>${icon}${title}</h3>${inner}</section>`;
   if (tab === "summary") {
-    if (!s) html = `<p class="empty">${live ? "" : t ? "Sin resumen todavía." : "Sin procesar. Pulsa «Transcribir y resumir»."}</p>`;
+    if (!s) html = `<p class="empty">${ICON.doc}${live ? "El resumen aparecerá al terminar la grabación." : t ? "Sin resumen todavía." : "Sin procesar todavía.<br>Pulsa «Transcribir y resumir»."}</p>`;
     else {
-      html = marked.parse(s.summary || "");
-      if (s.action_items.length) html += `<h3>Tareas</h3><ul class="todo">${s.action_items.map(a =>
-        `<li><span>☐</span><span>${esc(a.task)}${a.owner || a.due ? `<br><span class="who">${esc([a.owner, a.due].filter(Boolean).join(" · "))}</span>` : ""}</span></li>`).join("")}</ul>`;
-      if (s.decisions.length) html += `<h3>Decisiones</h3><ul>${s.decisions.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`;
-      if (s.key_points.length) html += `<h3>Puntos clave</h3><ul>${s.key_points.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`;
-      if (s.topics.length) html += `<h3>Temas</h3>${s.topics.map(x =>
-        `<div class="seg"><span class="ts" data-t="${toSec(x.timestamp)}">${esc(String(x.timestamp).replace(/[[\]]/g, ""))}</span><span>${esc(x.topic)}</span></div>`).join("")}`;
-      if (s.participants.length) html += `<h3>Participantes</h3><p>${s.participants.map(esc).join(", ")}</p>`;
+      html = card(ICON.doc, "Resumen", `<div class="prose">${marked.parse(s.summary || "")}</div>`);
+      if (s.action_items.length) html += card(ICON.check, "Tareas", `<ul class="todo">${s.action_items.map(a =>
+        `<li><span class="box"></span><span>${esc(a.task)}${a.owner || a.due ? `<br><span class="who">${esc([a.owner, a.due].filter(Boolean).join(" · "))}</span>` : ""}</span></li>`).join("")}</ul>`);
+      if (s.decisions.length) html += card(ICON.flag, "Decisiones", `<ul>${s.decisions.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`);
+      if (s.key_points.length) html += card(ICON.star, "Puntos clave", `<ul>${s.key_points.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`);
+      if (s.topics.length) html += card(ICON.list, "Temas", s.topics.map(x =>
+        `<div class="topic"><span class="ts" data-t="${toSec(x.timestamp)}">${esc(String(x.timestamp).replace(/[[\]]/g, ""))}</span><span>${esc(x.topic)}</span></div>`).join(""));
+      if (s.participants.length) html += card(ICON.users, "Participantes", `<div class="people">${s.participants.map(p => `<span>${esc(p)}</span>`).join("")}</div>`);
     }
   } else if (tab === "transcript") {
-    html = t ? t.segments.map(x => `<div class="seg" data-start="${x.start}" data-end="${x.end}">
-      <span class="ts" data-t="${x.start}">${fmtTs(x.start)}</span><span>${esc(x.text)}</span></div>`).join("")
-      : `<p class="empty">Sin transcripción todavía.</p>`;
+    html = t ? `<div class="transcript">${t.segments.map(x => `<div class="seg" data-start="${x.start}" data-end="${x.end}">
+      <span class="ts" data-t="${x.start}">${fmtTs(x.start)}</span><span>${esc(x.text)}</span></div>`).join("")}</div>`
+      : `<p class="empty">${ICON.doc}Sin transcripción todavía.</p>`;
   } else {
-    html = t ? `<form class="ask" id="askForm"><input id="q" placeholder="¿Qué se acordó sobre…?" autocomplete="off"><button class="primary">Preguntar</button></form><div id="answer"></div>`
-      : `<p class="empty">Transcribe la grabación para poder preguntar.</p>`;
+    html = t ? `<form class="ask" id="askForm"><input id="q" placeholder="Pregunta sobre esta conversación…" autocomplete="off"><button class="primary">Preguntar</button></form><div id="answer"></div>`
+      : `<p class="empty">${ICON.doc}Transcribe la grabación para poder preguntar.</p>`;
   }
   const body = $("#dBody");
   if (tab !== "ask" || !$("#askForm")) body.innerHTML = html;
@@ -409,14 +456,35 @@ function renderDetail() {
     e.preventDefault();
     const q = $("#q").value.trim();
     if (!q) return;
-    $("#answer").innerHTML = `<div class="answer"><p>Pensando…</p></div>`;
-    try { $("#answer").innerHTML = `<div class="answer">${marked.parse(await ask(current.transcript, q, aiSettings()))}</div>`; }
-    catch (err) { $("#answer").innerHTML = `<div class="answer"><p>${esc(err.message)}</p></div>`; }
+    const answer = inner => ($("#answer").innerHTML = `<div class="answer card"><h3>${esc(q)}</h3><div class="prose">${inner}</div></div>`);
+    answer("<p>Pensando…</p>");
+    try { answer(marked.parse(await ask(current.transcript, q, aiSettings()))); }
+    catch (err) { answer(`<p>${esc(err.message)}</p>`); }
   };
 }
 
-$("#audio").ontimeupdate = () => {
-  const now = $("#audio").currentTime;
+const audio = $("#audio"), seek = $("#seek");
+const mmss = x => (isFinite(x) ? `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, "0")}` : "0:00");
+const audioDur = () => (isFinite(audio.duration) && audio.duration) || current?.duration || 0;
+function renderPlayer() {
+  const p = audioDur() ? audio.currentTime / audioDur() : 0;
+  if (!seek.matches(":active")) seek.value = Math.round(p * 1000);
+  seek.style.setProperty("--p", `${p * 100}%`);
+  $("#tCur").textContent = mmss(audio.currentTime);
+  $("#tDur").textContent = mmss(audioDur());
+  $("#playIcon").innerHTML = audio.paused ? ICON.play : ICON.pause;
+}
+["play", "pause", "loadedmetadata", "durationchange", "emptied"].forEach(ev => audio.addEventListener(ev, renderPlayer));
+$("#playBtn").onclick = () => (audio.paused ? audio.play() : audio.pause());
+seek.oninput = () => { audio.currentTime = (seek.value / 1000) * audioDur(); renderPlayer(); };
+$("#speed").onclick = () => {
+  const speeds = [1, 1.25, 1.5, 2], next = speeds[(speeds.indexOf(audio.playbackRate) + 1) % speeds.length];
+  audio.playbackRate = next;
+  $("#speed").textContent = `${String(next).replace(".", ",")}×`;
+};
+audio.ontimeupdate = () => {
+  renderPlayer();
+  const now = audio.currentTime;
   document.querySelectorAll(".seg[data-start]").forEach(el => el.classList.toggle("now", now >= el.dataset.start && now < el.dataset.end));
 };
 document.querySelectorAll("#tabs button").forEach(b => (b.onclick = () => { tab = b.dataset.tab; renderDetail(); }));

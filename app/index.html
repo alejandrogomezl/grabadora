@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#151515">
+<meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 <title>Grabadora</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon-192.png">
@@ -12,9 +13,9 @@
 </head>
 <body>
 <header class="top">
-  <button class="back" id="back" hidden aria-label="Volver">‹</button>
-  <h1 id="heading">Grabadora</h1>
-  <button class="icon" id="openSettings" aria-label="Ajustes">⚙</button>
+  <button class="icon back" id="back" hidden aria-label="Volver"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+  <h1 id="heading">Grabaciones</h1>
+  <button class="icon" id="openSettings" aria-label="Ajustes"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
 </header>
 
 <main>
@@ -22,58 +23,64 @@
   <section id="viewList">
     <div class="device" id="device">
       <div class="device-row">
-        <span class="dot" id="devDot"></span>
+        <div class="dev-icon" id="devDot"><svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="3"/><circle cx="12" cy="15.5" r="1.6"/><line x1="10.5" y1="6" x2="13.5" y2="6"/></svg></div>
         <div class="device-text">
           <strong id="devTitle">StickS3 desconectado</strong>
           <span id="devSub">Pulsa conectar con la grabadora encendida cerca</span>
           <small id="devDiag" class="diag"></small>
         </div>
-        <button class="primary" id="connect">Conectar</button>
+        <button class="pill" id="connect">Conectar</button>
       </div>
       <div class="progress" id="syncBar" hidden><div id="syncFill"></div></div>
-      <button class="rec" id="remoteRec" hidden>● Grabar</button>
     </div>
+    <label class="search">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+      <input id="search" type="search" placeholder="Buscar en grabaciones" autocomplete="off">
+    </label>
     <div id="list"></div>
   </section>
 
   <!-- Detalle -->
   <section id="viewDetail" hidden>
-    <h2 contenteditable id="dTitle"></h2>
-    <p class="meta" id="dMeta"></p>
-    <audio controls preload="metadata" id="audio"></audio>
+    <h2 contenteditable spellcheck="false" id="dTitle"></h2>
+    <div class="chips" id="dMeta"></div>
     <div class="status" id="dStatus" hidden></div>
-    <nav class="tabs" id="tabs">
+    <nav class="segmented" id="tabs">
       <button data-tab="summary" class="on">Resumen</button>
       <button data-tab="transcript">Transcripción</button>
       <button data-tab="ask">Preguntar</button>
     </nav>
     <div id="dBody"></div>
     <div class="actions">
-      <button id="share">Compartir</button>
-      <button id="process">Procesar</button>
-      <button id="resummarize">Volver a resumir</button>
-      <button id="download">Descargar audio</button>
-      <button id="delete" class="danger">Eliminar</button>
+      <button id="share"><svg viewBox="0 0 24 24"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>Compartir</button>
+      <button id="process"><svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg><span>Procesar</span></button>
+      <button id="resummarize"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>Volver a resumir</button>
+      <button id="download"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>Audio</button>
+      <button id="delete" class="danger"><svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>Eliminar</button>
     </div>
   </section>
 
   <!-- Ajustes -->
   <section id="viewSettings" hidden>
-    <form id="settingsForm">
+    <form id="settingsForm" class="settings">
       <h3>Cuenta en el servidor</h3>
+      <div class="group">
       <p class="hint">Guarda audio, transcripción y resumen en tu servidor y los recupera en otros dispositivos.</p>
       <label>URL del servidor<input name="serverUrl" type="url" placeholder="https://grabadora.alejandrogl.es"></label>
       <div id="loggedOut">
         <label>Correo<input id="loginEmail" type="email" autocomplete="username"></label>
         <label>Contraseña<input id="loginPassword" type="password" autocomplete="current-password"></label>
-        <button type="button" class="primary" id="loginBtn">Iniciar sesión</button>
+        <button type="button" class="primary wide" id="loginBtn">Iniciar sesión</button>
       </div>
       <div id="loggedIn" hidden>
         <p>Sesión iniciada como <strong id="loggedEmail"></strong></p>
         <button type="button" id="logoutBtn">Cerrar sesión</button>
       </div>
 
+      </div>
+
       <h3>Inteligencia artificial</h3>
+      <div class="group">
       <label>Usar
         <select name="aiSource">
           <option value="server">La IA de mi servidor (recomendado: sin claves en el móvil)</option>
@@ -116,16 +123,32 @@
         </div>
       </div>
 
+      </div>
+
       <h3>Procesado</h3>
+      <div class="group">
       <label class="check"><input type="checkbox" name="autoProcess"> Transcribir y resumir al terminar cada grabación</label>
       <p class="hint">El audio pasa al móvil mientras grabas (cada 30 s) y se borra del StickS3 en cuanto está a salvo.</p>
 
+      </div>
       <p class="hint">Las claves propias se guardan solo en este móvil y se envían directamente a cada proveedor.</p>
-      <button class="primary" type="submit">Guardar</button>
+      <button class="primary wide" type="submit">Guardar</button>
       <p class="hint" id="storageInfo"></p>
     </form>
   </section>
 </main>
+
+<button class="fab" id="remoteRec" hidden><span class="fab-dot"></span><span id="recLabel">Grabar</span></button>
+
+<div class="player" id="player" hidden>
+  <audio preload="metadata" id="audio"></audio>
+  <button class="play" id="playBtn" aria-label="Reproducir"><svg viewBox="0 0 24 24" id="playIcon"><polygon points="7 4 20 12 7 20"/></svg></button>
+  <div class="pl-mid">
+    <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Posición">
+    <div class="pl-times"><span id="tCur">0:00</span><span id="tDur">0:00</span></div>
+  </div>
+  <button class="speed" id="speed">1×</button>
+</div>
 
 <div class="toast" id="toast" hidden></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
